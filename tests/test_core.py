@@ -6,14 +6,18 @@ import pytest
 
 from canvas_split_assignment.api import normalize_base_url
 from canvas_split_assignment.errors import CanvasError
-from canvas_split_assignment.models import CriterionClo
+from canvas_split_assignment.models import CriterionClo, QuizMapping
 from canvas_split_assignment.scoring import (
+    apply_adjustment_evenly,
     apply_penalty_evenly,
     build_clo_mapping,
+    build_quiz_targets,
     build_targets,
     clo_assignment_name,
+    evaluate_quiz_submission,
     evaluate_submission,
     extract_clo,
+    extract_quiz_questions,
     find_clo_variants,
     format_points,
     score_assessment,
@@ -297,6 +301,157 @@ def test_evaluate_tolerates_tiny_float_noise():
     submission = graded(20.0000001, {"c1": {"points": 10.0}, "c2": {"points": 10.0}})
     ev = evaluate_submission(submission, mapping(), PATTERN)
     assert ev.status == "graded"
+
+
+# --------------------------------------------------------------------------- #
+# New Quizzes
+# --------------------------------------------------------------------------- #
+
+
+def quiz_mapping() -> dict[str, QuizMapping]:
+    return {
+        "q1": QuizMapping("q1", 1, "Q1", 4.0, {"CLO1": 1.0}),
+        "q2": QuizMapping("q2", 2, "Q2", 4.0, {"CLO1": 0.5, "CLO2": 0.5}),
+    }
+
+
+def test_extract_quiz_questions_skips_passages_and_zero_point_items():
+    items = [
+        {
+            "id": "q1",
+            "position": 1,
+            "points_possible": 4.0,
+            "entry_type": "Item",
+            "entry": {"title": "Q1", "item_body": "<p>What is <strong>1+1</strong>?</p>"},
+        },
+        {"id": "p1", "position": 2, "points_possible": 0, "entry_type": "Stimulus"},
+        {"id": "q2", "position": 3, "points_possible": 0, "entry_type": "Item"},
+        {"id": "b1", "position": 4, "points_possible": 5, "entry_type": "BankEntry"},
+    ]
+    questions, ignored = extract_quiz_questions(items)
+    assert ignored == 3
+    assert len(questions) == 1
+    assert questions[0].item_id == "q1"
+    assert questions[0].snippet == "What is 1+1 ?"
+
+
+def test_build_quiz_targets_accumulates_weighted_points():
+    targets, _ = build_quiz_targets("Quiz 1", list(quiz_mapping().values()), {})
+    by_clo = {t.clo: t for t in targets}
+    assert by_clo["CLO1"].points_possible == 6.0
+    assert by_clo["CLO2"].points_possible == 2.0
+    assert by_clo["CLO1"].name == "Quiz 1 - [CLO1]"
+
+
+def test_apply_adjustment_evenly_adds_positive_and_negative():
+    adjusted, per = apply_adjustment_evenly({"CLO1": 9.0, "CLO2": 3.0}, 2.0)
+    assert per == 1.0
+    assert adjusted == {"CLO1": 10.0, "CLO2": 4.0}
+    adjusted, per = apply_adjustment_evenly({"A": 1.0, "B": 1.0, "C": 1.0}, -1.0)
+    assert round(per, 4) == round(-1 / 3, 4)
+    assert round(sum(adjusted.values()), 2) == 2.0
+
+
+def test_evaluate_quiz_submission_splits_weighted_item_scores():
+    submission = {"workflow_state": "graded", "score": 8.0}
+    results = [
+        {"item_id": "q1", "position": 1, "score": 4.0},
+        {"item_id": "q2", "position": 2, "score": 4.0},
+    ]
+    ev = evaluate_quiz_submission(submission, quiz_mapping(), results)
+    assert ev.status == "graded"
+    assert ev.totals == {"CLO1": 6.0, "CLO2": 2.0}
+
+
+def test_evaluate_quiz_submission_spreads_fudge_points_evenly():
+    submission = {"workflow_state": "graded", "score": 10.0}
+    results = [
+        {"item_id": "q1", "position": 1, "score": 4.0},
+        {"item_id": "q2", "position": 2, "score": 4.0},
+    ]
+    ev = evaluate_quiz_submission(
+        submission, quiz_mapping(), results, fudge_points=2.0
+    )
+    assert ev.status == "graded"
+    assert ev.fudge_applied == 2.0
+    assert ev.totals == {"CLO1": 7.0, "CLO2": 3.0}
+    assert round(sum(ev.totals.values()), 2) == 10.0
+
+
+def test_evaluate_quiz_submission_negative_fudge_warns_when_clo_goes_negative():
+    submission = {"workflow_state": "graded", "score": -1.0}
+    results = [
+        {"item_id": "q1", "position": 1, "score": 1.0},
+        {"item_id": "q2", "position": 2, "score": 0.0},
+    ]
+    ev = evaluate_quiz_submission(
+        submission, quiz_mapping(), results, fudge_points=-2.0
+    )
+    assert ev.status == "graded"
+    assert ev.totals == {"CLO1": 0.0, "CLO2": -1.0}
+    assert any("negative CLO total" in w for w in ev.warnings)
+
+
+def test_evaluate_quiz_submission_skips_pending_items():
+    submission = {"workflow_state": "graded", "score": 4.0}
+    results = [
+        {"item_id": "q1", "position": 1, "score": 4.0},
+        {"item_id": "q2", "position": 2, "score": None},
+    ]
+    ev = evaluate_quiz_submission(submission, quiz_mapping(), results)
+    assert ev.status == "pending_items"
+    assert ev.totals == {}
+
+
+def test_evaluate_quiz_submission_skips_attempt_that_needs_review():
+    submission = {"workflow_state": "graded", "score": 8.0}
+    results = [
+        {"item_id": "q1", "position": 1, "score": 4.0},
+        {"item_id": "q2", "position": 2, "score": 4.0},
+    ]
+    ev = evaluate_quiz_submission(
+        submission, quiz_mapping(), results, pending_review=True
+    )
+    assert ev.status == "pending_items"
+    assert ev.totals == {}
+
+
+def test_evaluate_quiz_submission_skips_unexplained_score_gap():
+    submission = {"workflow_state": "graded", "score": 9.0}
+    results = [
+        {"item_id": "q1", "position": 1, "score": 4.0},
+        {"item_id": "q2", "position": 2, "score": 4.0},
+    ]
+    ev = evaluate_quiz_submission(submission, quiz_mapping(), results)
+    assert ev.status == "score_mismatch"
+    assert ev.totals == {}
+
+
+def test_evaluate_quiz_submission_penalty_and_fudge_together():
+    submission = {
+        "workflow_state": "graded",
+        "score": 9.0,
+        "points_deducted": 1.0,
+        "late_policy_status": "late",
+    }
+    results = [
+        {"item_id": "q1", "position": 1, "score": 4.0},
+        {"item_id": "q2", "position": 2, "score": 4.0},
+    ]
+    ev = evaluate_quiz_submission(
+        submission, quiz_mapping(), results, fudge_points=1.0
+    )
+    # 8 item points - 1 penalty + 1 fudge = 8? Canvas score 9 doesn't match,
+    # so make the score consistent with the adjustments.
+    assert ev.status == "score_mismatch"
+    submission["score"] = 8.0
+    ev = evaluate_quiz_submission(
+        submission, quiz_mapping(), results, fudge_points=1.0
+    )
+    assert ev.status == "graded"
+    assert ev.penalty_applied == 1.0
+    assert ev.fudge_applied == 1.0
+    assert round(sum(ev.totals.values()), 2) == 8.0
 
 
 # --------------------------------------------------------------------------- #

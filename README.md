@@ -6,12 +6,42 @@ and post each student's rubric points per CLO.
 For every assignment you select, the tool:
 
 1. reads the assignment's rubric and extracts a CLO from each criterion using a
-   regular expression you provide;
+   regular expression you provide — or, for a **New Quiz without a rubric**, asks
+   you for the quiz's CLOs and maps each question to the CLO(s) it contributes to;
 2. creates one **No Submission** assignment per unique CLO, named
-   `<assignment name> - [<CLO>]` — points possible equal the CLO's rubric points,
-   counted toward the final grade;
-3. walks the graded submissions, splits each student's rubric points per CLO, and
-   posts the totals as that student's grade in the matching CLO assignment.
+   `<assignment name> - [<CLO>]` — points possible equal the CLO's rubric (or
+   mapped question) points, counted toward the final grade;
+3. walks the graded submissions, splits each student's rubric (or quiz-item)
+   points per CLO, and posts the totals as that student's grade in the matching
+   CLO assignment.
+
+### New Quizzes without a rubric
+
+When a selected assignment has no rubric, the tool checks whether it is a
+Canvas **New Quiz**. If so it:
+
+1. lists the quiz's questions (title, text snippet, points);
+2. prompts for the quiz's CLO labels (comma-separated);
+3. asks, for each question, which CLO(s) it contributes to. Selecting none
+   excludes the question from CLO totals; selecting several lets you **split
+   evenly**, give **full points to each CLO**, or enter **custom percentages**
+   that add up to 100%.
+
+Each CLO's assignment points possible is the sum of the question points
+attributed to it. Student scores come from the New Quizzes item results for
+Canvas's score-to-keep attempt, using partial credit per item. The same
+grade-integrity rules apply:
+
+* unanswered / ungraded items skip that student with a warning;
+* item totals must reconcile with the recorded Canvas score;
+* automatic late penalties (`points_deducted`) are spread evenly across the
+  CLOs;
+* **fudge points** are spread evenly across the CLOs too (positive or negative);
+  if the recorded score still cannot be reconciled, the student is skipped and
+  warned about.
+
+The New Quizzes API uses a separate token scope
+(`/api/quiz/v1/...`); if the token lacks it, the tool reports a 403 warning.
 
 ### How grades are posted
 
@@ -34,7 +64,8 @@ requests automatically.
 ### Grade-integrity rules
 
 * A submission is only split when its recorded grade equals the total of its
-  rubric assessment (within `0.01` points).
+  rubric assessment / quiz items, adjusted by any late penalty and fudge points
+  (within `0.01` points).
 * If the grade is lower than the rubric total by **exactly** the automatic
   late/missing penalty (`points_deducted`), the submission is kept and the
   penalty is **spread evenly across the CLOs** (rounding remainder goes to the
@@ -123,9 +154,9 @@ Layout:
 
 ```
 src/canvas_split_assignment/
-  api.py       Canvas REST client (pagination, retries, error mapping)
+  api.py       Canvas REST client (pagination, retries, New Quizzes API)
   models.py    shared dataclasses
-  scoring.py   pure CLO mapping / per-submission scoring logic
+  scoring.py   pure CLO/quiz mapping and per-submission scoring logic
   ui.py        rich rendering + questionary prompts
   cli.py       prompts, planning, execution, entry point
 tests/

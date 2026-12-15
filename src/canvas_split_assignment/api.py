@@ -10,6 +10,10 @@ Endpoint reference (Canvas LMS REST API):
   POST /api/v1/courses/:course_id/assignments           (assignment[submission_types][]=none)
   PUT  /api/v1/courses/:course_id/assignments/:aid/submissions/:uid
         (submission[posted_grade])
+  GET  /api/quiz/v1/courses/:course_id/quizzes/:assignment_id
+  GET  /api/quiz/v1/courses/:course_id/quizzes/:assignment_id/items
+  GET  /api/quiz/v1/courses/:course_id/quizzes/:assignment_id/submissions/:sid
+  GET  /api/quiz/v1/courses/:course_id/quizzes/:assignment_id/submissions/:sid/item_results
 """
 
 from __future__ import annotations
@@ -128,6 +132,9 @@ class CanvasClient:
     def _url(self, path: str) -> str:
         if path.startswith(("http://", "https://")):
             return path
+        if path.startswith("/api/"):
+            # e.g. the New Quizzes service lives under /api/quiz/v1
+            return f"{self.base_url}{path}"
         return f"{self.base_url}{API_PREFIX}{path}"
 
     def _request(
@@ -373,3 +380,40 @@ class CanvasClient:
             except (TypeError, ValueError):
                 scores[user_id] = None
         return scores
+
+    # -- New Quizzes ------------------------------------------------------- #
+
+    def get_new_quiz(self, course_id: int, assignment_id: int) -> dict[str, Any]:
+        """GET a New Quiz by its Canvas assignment id (404 if not a New Quiz)."""
+        path = f"/api/quiz/v1/courses/{course_id}/quizzes/{assignment_id}"
+        response = self._request("GET", path)
+        payload = self._json(response, self._url(path))
+        if not isinstance(payload, dict):
+            raise CanvasAPIError(f"Unexpected response for New Quiz {assignment_id}.")
+        return payload
+
+    def list_new_quiz_items(self, course_id: int, assignment_id: int) -> list[dict[str, Any]]:
+        path = f"/api/quiz/v1/courses/{course_id}/quizzes/{assignment_id}/items"
+        return list(self._paginate(path, params={"per_page": PER_PAGE}))
+
+    def get_new_quiz_submission(
+        self, course_id: int, assignment_id: int, submission_id: int
+    ) -> dict[str, Any]:
+        path = (
+            f"/api/quiz/v1/courses/{course_id}/quizzes/{assignment_id}"
+            f"/submissions/{submission_id}"
+        )
+        response = self._request("GET", path)
+        payload = self._json(response, self._url(path))
+        if not isinstance(payload, dict):
+            raise CanvasAPIError(f"Unexpected response for quiz submission {submission_id}.")
+        return payload
+
+    def list_new_quiz_item_results(
+        self, course_id: int, assignment_id: int, submission_id: int
+    ) -> list[dict[str, Any]]:
+        path = (
+            f"/api/quiz/v1/courses/{course_id}/quizzes/{assignment_id}"
+            f"/submissions/{submission_id}/item_results"
+        )
+        return list(self._paginate(path, params={"per_page": PER_PAGE}))

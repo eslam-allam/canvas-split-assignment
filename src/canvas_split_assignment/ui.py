@@ -93,7 +93,27 @@ class Ui:
     def confirm(self, message: str, *, default: bool = True) -> bool:
         return bool(questionary.confirm(message, default=default).unsafe_ask())
 
-    def checkbox(self, message: str, choices: Sequence[tuple[str, Any]]) -> list[Any]:
+    def choice(
+        self,
+        message: str,
+        choices: Sequence[tuple[str, Any]],
+        *,
+        default: Any | None = None,
+    ) -> Any:
+        """Pick exactly one of the choices (questionary.select)."""
+        return questionary.select(
+            message,
+            choices=[Choice(title=title, value=value) for title, value in choices],
+            default=default,
+        ).unsafe_ask()
+
+    def checkbox(
+        self,
+        message: str,
+        choices: Sequence[tuple[str, Any]],
+        *,
+        allow_empty: bool = False,
+    ) -> list[Any]:
         """Multi-select with an optional filter for long lists."""
         pool = list(choices)
         while True:
@@ -117,6 +137,8 @@ class Ui:
             ).unsafe_ask()
             if picked:
                 return list(picked)
+            if allow_empty:
+                return []
             if self.confirm("Nothing selected — skip this step?", default=True):
                 return []
 
@@ -224,12 +246,16 @@ def render_summary(ui: Ui, report: RunReport) -> None:
             "skipped_no_rubric",
             "skipped_score_mismatch",
             "skipped_no_clo",
+            "skipped_pending",
+            "skipped_no_items",
             "late_penalties",
+            "fudge_adjustments",
             "grades_posted",
             "grades_failed",
         ):
             setattr(totals, key, getattr(totals, key) + getattr(stats, key))
         totals.late_penalty_points += stats.late_penalty_points
+        totals.fudge_points += stats.fudge_points
         if plan.skipped_reason:
             table.add_row(
                 escape(plan.course.label),
@@ -288,6 +314,15 @@ def render_summary(ui: Ui, report: RunReport) -> None:
             skipped.append(f"{stats.skipped_score_mismatch} grade/rubric mismatch")
         if stats.skipped_no_clo:
             skipped.append(f"{stats.skipped_no_clo} with no mapped CLO points")
+        if stats.skipped_pending:
+            skipped.append(f"{stats.skipped_pending} with ungraded quiz items")
+        if stats.skipped_no_items:
+            skipped.append(f"{stats.skipped_no_items} graded without quiz item results")
+        if stats.fudge_adjustments:
+            notes.append(
+                f"fudge points of {format_points(stats.fudge_points)} spread evenly across "
+                f"CLOs for {stats.fudge_adjustments} submission(s)"
+            )
         if skipped:
             notes.append("skipped submission(s): " + ", ".join(skipped))
         if notes:
@@ -309,6 +344,11 @@ def render_summary(ui: Ui, report: RunReport) -> None:
             + (
                 f" · [yellow]{totals.late_penalties}[/] late penalty/penalties applied"
                 if totals.late_penalties
+                else ""
+            )
+            + (
+                f" · [yellow]{totals.fudge_adjustments}[/] fudge adjustment(s) applied"
+                if totals.fudge_adjustments
                 else ""
             )
             + (

@@ -14,12 +14,23 @@ from rich import box
 from rich.panel import Panel
 
 from .api import CanvasClient, normalize_base_url
-from .errors import CanvasAuthError, CanvasError
-from .models import AssignmentPlan, AssignmentRunStats, CloTarget, CourseInfo, RunReport
+from .errors import CanvasAPIError, CanvasAuthError, CanvasError
+from .models import (
+    AssignmentPlan,
+    AssignmentRunStats,
+    CloTarget,
+    CourseInfo,
+    QuizMapping,
+    QuizQuestion,
+    RunReport,
+)
 from .scoring import (
     build_clo_mapping,
+    build_quiz_targets,
     build_targets,
+    evaluate_quiz_submission,
     evaluate_submission,
+    extract_quiz_questions,
     find_clo_variants,
     format_points,
 )
@@ -170,6 +181,205 @@ def plan_assignment(
 
 
 # --------------------------------------------------------------------------- #
+# New Quizzes mapping prompts and planning
+# --------------------------------------------------------------------------- #
+
+
+SPLIT_MODE_CHOICES = [
+    ("Split evenly among the selected CLOs", "even"),
+    ("Give full points to each selected CLO", "full"),
+    ("Enter custom percentages", "custom"),
+]
+
+
+def parse_clo_labels(raw: str) -> list[str]:
+    """Split a comma-separated CLO list, trimming and deduplicating."""
+    labels: list[str] = []
+    for part in re.split(r"[,\n]", raw or ""):
+        label = part.strip()
+        if label and label not in labels:
+            labels.append(label)
+    return labels
+
+
+def ask_quiz_clos(ui: Ui, quiz_name: str) -> list[str]:
+    while True:
+        raw = ui.text(
+            f"CLO labels for '{quiz_name}' (comma-separated)",
+            default="",
+            instruction="e.g.  CLO1, CLO2, CLO3",
+        )
+        labels = parse_clo_labels(raw)
+        if labels:
+            return labels
+        ui.warn("Please enter at least one CLO label.")
+
+
+def _parse_percentage(raw: str) -> float | None:
+    text_value = (raw or "").strip().rstrip("%").strip()
+    try:
+        value = float(text_value)
+    except ValueError:
+        return None
+    if value <= 0 or value > 100:
+        return None
+    return value
+
+
+def ask_question_shares(ui: Ui, selected: list[str]) -> dict[str, float]:
+    """Return the per-CLO share of one question's points."""
+    if len(selected) == 1:
+        return {selected[0]: 1.0}
+    mode = ui.choice(
+        "How should this question's points count toward "
+        + ", ".join(selected)
+        + "?",
+        SPLIT_MODE_CHOICES,
+        default="even",
+    )
+    if mode == "full":
+        return {clo: 1.0 for clo in selected}
+    if mode == "even":
+        share = 1.0 / len(selected)
+        return {clo: share for clo in selected}
+    while True:
+        shares: dict[str, float] = {}
+        for clo in selected:
+            raw = ui.text(f"Percentage of this question's points for '{clo}'", default="")
+            value = _parse_percentage(raw)
+            if value is None:
+                ui.warn("Enter a percentage between 0 and 100 (exclusive).")
+                shares = {}
+                break
+            shares[clo] = value / 100.0
+        if not shares:
+            continue
+        total = sum(shares.values()) * 100.0
+        if abs(total - 100.0) > 0.01:
+            ui.warn(f"The percentages must add up to 100% (got {format_points(total)}%).")
+            continue
+        return shares
+
+
+def prompt_quiz_mapping(
+    ui: Ui, quiz_name: str, questions: list[QuizQuestion]
+) -> list[QuizMapping]:
+    """Ask for the quiz's CLOs, then map each question to one or more of them."""
+    clos = ask_quiz_clos(ui, quiz_name)
+    ui.info(f"{len(questions)} question(s) — map each to its CLO(s), or select none to skip it")
+    mappings: list[QuizMapping] = []
+    for index, question in enumerate(questions, start=1):
+        heading = (
+            f"Q{index}/{len(questions)} · {question.title} · "
+            f"{format_points(question.points_possible)} pts"
+        )
+        if question.snippet:
+            heading += f" — {question.snippet}"
+        ui.heading(heading)
+        picked = ui.checkbox(
+            f"Which CLO(s) does this question contribute to?",
+            [(clo, clo) for clo in clos],
+            allow_empty=True,
+        )
+        if not picked:
+            ui.info("Not mapped — excluded from CLO totals")
+            continue
+        shares = ask_question_shares(ui, picked)
+        mappings.append(
+            QuizMapping(
+                item_id=question.item_id,
+                position=question.position,
+                title=question.title,
+                points_possible=question.points_possible,
+                shares=shares,
+            )
+        )
+    return mappings
+
+
+def plan_quiz_assignment(
+    ui: Ui,
+    client: CanvasClient,
+    course: CourseInfo,
+    detail: dict[str, Any],
+    existing_by_name: dict[str, int],
+    existing_published: dict[str, bool] | None = None,
+) -> AssignmentPlan:
+    """Plan a rubric-less New Quiz assignment (or skip it if it is not one)."""
+    assignment_id = int(detail.get("id") or 0)
+    source_name = str(detail.get("name") or f"assignment {assignment_id}")
+    plan = AssignmentPlan(course=course, assignment_id=assignment_id, assignment_name=source_name)
+
+    try:
+        client.get_new_quiz(course.id, assignment_id)
+    except CanvasAPIError as exc:
+        if exc.status == 404:
+            plan.skipped_reason = "no rubric"
+            plan.warnings.append("has no rubric attached — skipped")
+        elif exc.status == 403:
+            plan.skipped_reason = "no rubric"
+            plan.warnings.append(
+                "has no rubric, and Canvas refused the New Quizzes API (403) — "
+                "the token may lack the New Quizzes scope: " + str(exc)
+            )
+        else:
+            plan.errors.append(f"could not check whether this is a New Quiz: {exc}")
+        return plan
+    except CanvasError as exc:
+        plan.errors.append(f"could not check whether this is a New Quiz: {exc}")
+        return plan
+
+    try:
+        items = client.list_new_quiz_items(course.id, assignment_id)
+    except CanvasError as exc:
+        plan.errors.append(f"could not read the quiz's questions: {exc}")
+        return plan
+
+    questions, ignored = extract_quiz_questions(items)
+    if ignored:
+        plan.warnings.append(f"{ignored} passage/zero-point item(s) ignored")
+    if not questions:
+        plan.skipped_reason = "quiz has no gradable questions"
+        plan.warnings.append("has no gradable questions — skipped")
+        return plan
+
+    mappings = prompt_quiz_mapping(ui, source_name, questions)
+    if not mappings:
+        plan.skipped_reason = "no quiz question mapped to a CLO"
+        plan.warnings.append("no quiz question was mapped to a CLO — skipped")
+        return plan
+
+    all_clos: list[str] = []
+    for mapping in mappings:
+        for clo in mapping.shares:
+            if clo not in all_clos:
+                all_clos.append(clo)
+    for variants in find_clo_variants(all_clos):
+        plan.warnings.append(
+            "possible duplicate CLO labels: " + ", ".join(f"'{v}'" for v in variants)
+        )
+
+    targets, name_warnings = build_quiz_targets(
+        source_name, mappings, existing_by_name, existing_published
+    )
+    plan.warnings.extend(name_warnings)
+    for target in targets:
+        if target.existing_assignment_id is not None:
+            plan.warnings.append(
+                f"an assignment named '{target.name}' already exists "
+                f"(#{target.existing_assignment_id}) — it will be reused"
+            )
+        if target.existing_assignment_id is not None and not target.published:
+            plan.warnings.append(
+                f"'{target.name}' is unpublished — it will be published before grading "
+                "(Canvas only accepts grades on published assignments)"
+            )
+    plan.quiz_items = {mapping.item_id: mapping for mapping in mappings}
+    plan.targets = targets
+    return plan
+
+
+# --------------------------------------------------------------------------- #
 # Execution
 # --------------------------------------------------------------------------- #
 
@@ -209,7 +419,7 @@ def execute_plan(
             description = (
                 f"<p>Auto-generated CLO breakdown of "
                 f"<strong>{html.escape(plan.assignment_name)}</strong>. "
-                f"The grade in this column is the total rubric points a student earned for "
+                f"The grade in this column is the total points a student earned for "
                 f"<strong>{html.escape(target.clo)}</strong>.</p>"
             )
             data = {
@@ -252,12 +462,64 @@ def execute_plan(
     posts: list[tuple[dict[str, Any], dict[str, float], str]] = []
     orphan: dict[str, int] = {}
     live_clos = {t.clo for t in live_targets}
+    is_quiz = plan.is_quiz
     for submission in submissions:
         if not isinstance(submission, dict):
             continue
         student = submission.get("user") if isinstance(submission.get("user"), dict) else {}
         name = str(student.get("name") or f"user {submission.get('user_id')}")
-        evaluation = evaluate_submission(submission, plan.mapping, pattern)
+        if is_quiz:
+            if submission.get("excused"):
+                stats.skipped_excused += 1
+                continue
+            if submission.get("workflow_state") != "graded":
+                stats.skipped_ungraded += 1
+                continue
+            canvas_submission_id = submission.get("id")
+            try:
+                submission_id = int(canvas_submission_id)
+            except (TypeError, ValueError):
+                submission_id = None
+            if submission_id is None:
+                stats.graded_submissions += 1
+                stats.skipped_no_items += 1
+                plan.warnings.append(
+                    f"skipped {name}: Canvas submission has no id — cannot read quiz items"
+                )
+                continue
+            try:
+                quiz_submission = client.get_new_quiz_submission(
+                    course_id, plan.assignment_id, submission_id
+                )
+                item_results = client.list_new_quiz_item_results(
+                    course_id, plan.assignment_id, submission_id
+                )
+            except CanvasError as exc:
+                stats.graded_submissions += 1
+                stats.skipped_no_items += 1
+                plan.warnings.append(f"skipped {name}: could not read quiz responses: {exc}")
+                continue
+            authoritative = (
+                quiz_submission.get("authoritative_result")
+                if isinstance(quiz_submission.get("authoritative_result"), dict)
+                else {}
+            )
+            fudge = authoritative.get("fudge_points")
+            auth_status = str(authoritative.get("status") or "").lower()
+            top_status = str(quiz_submission.get("status") or "").lower()
+            pending_review = bool(authoritative.get("requires_additional_review")) or (
+                auth_status not in ("", "graded")
+                or top_status in ("needs_grading", "pending_review")
+            )
+            evaluation = evaluate_quiz_submission(
+                submission,
+                plan.quiz_items,
+                item_results,
+                fudge_points=fudge,
+                pending_review=pending_review,
+            )
+        else:
+            evaluation = evaluate_submission(submission, plan.mapping, pattern)
         if evaluation.status == "ungraded":
             stats.skipped_ungraded += 1
             continue
@@ -268,6 +530,18 @@ def execute_plan(
         if evaluation.status == "no_rubric":
             stats.skipped_no_rubric += 1
             plan.warnings.append(f"skipped {name}: {evaluation.warnings[0]}")
+            continue
+        if evaluation.status == "no_items":
+            stats.skipped_no_items += 1
+            plan.warnings.append(
+                f"skipped {name}: {'; '.join(evaluation.warnings) or 'no quiz item results'}"
+            )
+            continue
+        if evaluation.status == "pending_items":
+            stats.skipped_pending += 1
+            plan.warnings.append(
+                f"skipped {name}: {'; '.join(evaluation.warnings) or 'quiz items not graded yet'}"
+            )
             continue
         if evaluation.status == "score_mismatch":
             stats.skipped_score_mismatch += 1
@@ -282,6 +556,9 @@ def execute_plan(
         if evaluation.penalty_applied:
             stats.late_penalties += 1
             stats.late_penalty_points += evaluation.penalty_applied
+        if evaluation.fudge_applied:
+            stats.fudge_adjustments += 1
+            stats.fudge_points += evaluation.fudge_applied
         for warning in evaluation.warnings:
             plan.warnings.append(f"{name}: {warning}")
         for clo in evaluation.totals:
@@ -568,7 +845,14 @@ def run(ui: Ui, args: argparse.Namespace, report: RunReport | None = None) -> in
                 plan.errors.append(f"could not read the assignment: {exc}")
                 report.plans.append(plan)
                 continue
-            plan = plan_assignment(course, detail, pattern, existing_by_name, existing_published)
+            if detail.get("rubric"):
+                plan = plan_assignment(
+                    course, detail, pattern, existing_by_name, existing_published
+                )
+            else:
+                plan = plan_quiz_assignment(
+                    ui, client, course, detail, existing_by_name, existing_published
+                )
             report.plans.append(plan)
 
         processable = [p for p in report.plans if p.is_processable]

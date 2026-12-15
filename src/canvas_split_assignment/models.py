@@ -38,6 +38,30 @@ class CriterionClo:
     description: str
 
 
+@dataclass(frozen=True)
+class QuizQuestion:
+    """A gradable New Quizzes item shown in the mapping prompts."""
+
+    item_id: str
+    position: int
+    title: str
+    snippet: str
+    points_possible: float
+
+
+@dataclass(frozen=True)
+class QuizMapping:
+    """A New Quiz item mapped to one or more CLOs with weights."""
+
+    item_id: str
+    position: int
+    title: str
+    points_possible: float
+    #: CLO label -> share of the question's points (1.0 = full points; shares may
+    #: exceed 1/n when a question gives full points to several CLOs).
+    shares: dict[str, float]
+
+
 @dataclass
 class CloTarget:
     """One CLO assignment that will back a source assignment."""
@@ -65,8 +89,12 @@ class AssignmentRunStats:
     skipped_no_rubric: int = 0
     skipped_score_mismatch: int = 0
     skipped_no_clo: int = 0
+    skipped_pending: int = 0
+    skipped_no_items: int = 0
     late_penalties: int = 0
     late_penalty_points: float = 0.0
+    fudge_adjustments: int = 0
+    fudge_points: float = 0.0
     grades_posted: int = 0
     grades_failed: int = 0
 
@@ -78,6 +106,8 @@ class AssignmentPlan:
     assignment_name: str
     targets: list[CloTarget] = field(default_factory=list)
     mapping: dict[str, CriterionClo] = field(default_factory=dict)
+    #: non-empty for New Quiz assignments (keyed by quiz item id)
+    quiz_items: dict[str, QuizMapping] = field(default_factory=dict)
     unmatched: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
@@ -87,6 +117,10 @@ class AssignmentPlan:
     @property
     def is_processable(self) -> bool:
         return self.skipped_reason is None and bool(self.targets)
+
+    @property
+    def is_quiz(self) -> bool:
+        return bool(self.quiz_items)
 
 
 @dataclass
@@ -104,7 +138,7 @@ class RunReport:
 class SubmissionEvaluation:
     """Result of checking one submission against the rubric."""
 
-    status: str  # graded | excused | ungraded | no_rubric | score_mismatch | no_mapped_criteria
+    status: str  # graded | excused | ungraded | no_rubric | no_items | pending_items | score_mismatch | no_mapped_criteria
     totals: dict[str, float] = field(default_factory=dict)
     rubric_total: float = 0.0
     score: float | None = None
@@ -113,3 +147,7 @@ class SubmissionEvaluation:
     penalty_applied: float = 0.0
     #: the per-CLO share of the penalty
     penalty_per_clo: float = 0.0
+    #: fudge points (signed) that were spread evenly across `totals`
+    fudge_applied: float = 0.0
+    #: the per-CLO share of the fudge points
+    fudge_per_clo: float = 0.0

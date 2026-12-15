@@ -20,22 +20,48 @@ from canvas_split_assignment.ui import Ui
 class FakeUi(Ui):
     """Scripted UI: canned answers, silent output."""
 
-    def __init__(self, *, checkbox_answers=None):
+    def __init__(
+        self,
+        *,
+        checkbox_answers=None,
+        text_answers=None,
+        choice_answers=None,
+        confirm_answers=None,
+    ):
         super().__init__(console=Console(file=io.StringIO(), width=120))
         self.checkbox_answers = [list(answer) for answer in (checkbox_answers or [])]
+        self.text_answers = list(text_answers or [])
+        self.choice_answers = list(choice_answers or [])
+        self.confirm_answers = list(confirm_answers or [])
         self.seen_choices: list[list] = []
         self.seen_choice_items: list[list[tuple[str, object]]] = []
+        self.seen_text_prompts: list[str] = []
+        self.seen_choice_prompts: list[str] = []
 
     def text(self, message, **kwargs):
-        raise AssertionError(f"unexpected text prompt: {message}")
+        if not self.text_answers:
+            raise AssertionError(f"unexpected text prompt: {message}")
+        self.seen_text_prompts.append(message)
+        return self.text_answers.pop(0)
 
     def secret(self, message):
         raise AssertionError(f"unexpected secret prompt: {message}")
 
     def confirm(self, message, **kwargs):
-        raise AssertionError(f"unexpected confirm prompt: {message}")
+        if not self.confirm_answers:
+            raise AssertionError(f"unexpected confirm prompt: {message}")
+        return self.confirm_answers.pop(0)
 
-    def checkbox(self, message, choices):
+    def choice(self, message, choices, *, default=None):
+        if not self.choice_answers:
+            raise AssertionError(f"unexpected choice prompt: {message}")
+        self.seen_choice_prompts.append(message)
+        answer = self.choice_answers.pop(0)
+        values = [value for _title, value in choices]
+        assert answer in values, f"queued {answer!r} is not in {values}"
+        return answer
+
+    def checkbox(self, message, choices, *, allow_empty=False):
         self.seen_choices.append([value for _title, value in choices])
         self.seen_choice_items.append(list(choices))
         answer = self.checkbox_answers.pop(0)
@@ -78,6 +104,11 @@ class FakeCanvas:
         self.bulk_available: bool = True
         self.inactive_users: set[int] = set()  # single PUT 403s, bulk still grades
         self.bulk_missing_users: set[int] = set()  # bulk skips them entirely
+        self.new_quizzes: dict[int, dict] = {}  # aid -> quiz
+        self.quiz_items: dict[int, list[dict]] = {}  # aid -> items
+        self.quiz_submissions: dict[int, dict] = {}  # canvas submission id -> NQ submission
+        self.quiz_item_results: dict[int, list[dict]] = {}  # canvas submission id -> results
+        self.quiz_requests: list[tuple[int, int]] = []
         self.posted: dict[int, dict[int, float]] = {}  # aid -> {uid: score}
         self.progress: dict[int, dict] = {}
         self._progress_counter = 0
@@ -167,6 +198,40 @@ class FakeCanvas:
             self.published.append((aid, state))
             self.events.append(("publish", aid))
             return httpx.Response(200, json={"id": aid, "published": state})
+
+        match = re.fullmatch(r"/api/quiz/v1/courses/(\d+)/quizzes/(\d+)", path)
+        if match and method == "GET":
+            aid = int(match.group(2))
+            quiz = self.new_quizzes.get(aid)
+            if quiz is None:
+                return httpx.Response(404, json={"errors": [{"message": "not found"}]})
+            return httpx.Response(200, json=quiz)
+
+        match = re.fullmatch(r"/api/quiz/v1/courses/(\d+)/quizzes/(\d+)/items", path)
+        if match and method == "GET":
+            aid = int(match.group(2))
+            if aid not in self.quiz_items:
+                return httpx.Response(404, json={"errors": [{"message": "not found"}]})
+            return httpx.Response(200, json=self.quiz_items[aid])
+
+        match = re.fullmatch(
+            r"/api/quiz/v1/courses/(\d+)/quizzes/(\d+)/submissions/(\d+)/item_results", path
+        )
+        if match and method == "GET":
+            sid = int(match.group(3))
+            self.quiz_requests.append((int(match.group(2)), sid))
+            if sid not in self.quiz_item_results:
+                return httpx.Response(404, json={"errors": [{"message": "not found"}]})
+            return httpx.Response(200, json=self.quiz_item_results[sid])
+
+        match = re.fullmatch(
+            r"/api/quiz/v1/courses/(\d+)/quizzes/(\d+)/submissions/(\d+)", path
+        )
+        if match and method == "GET":
+            sid = int(match.group(3))
+            if sid not in self.quiz_submissions:
+                return httpx.Response(404, json={"errors": [{"message": "not found"}]})
+            return httpx.Response(200, json=self.quiz_submissions[sid])
 
         match = re.fullmatch(r"/api/v1/courses/(\d+)/assignments/(\d+)/submissions", path)
         if match and method == "GET":
@@ -570,6 +635,238 @@ def test_criteria_without_clo_are_excluded_and_warned(monkeypatch):
     assert any("Teamwork" in w and "matches no CLO" in w for w in report.plans[0].warnings)
     # only the mapped criteria are posted
     assert sorted(fake.graded) == [(501, 7, "10"), (502, 7, "10")]
+
+
+# --------------------------------------------------------------------------- #
+# New Quizzes (rubric-less, question-mapped)
+# --------------------------------------------------------------------------- #
+
+
+def make_quiz_canvas():
+    fake = make_canvas(
+        extra_assignments=[{"id": 20, "name": "Quiz 1", "points_possible": 12.0}]
+    )
+    fake.details[20] = {"id": 20, "name": "Quiz 1", "points_possible": 12.0}
+    fake.new_quizzes[20] = {"id": "90", "title": "Quiz 1"}
+    fake.quiz_items[20] = [
+        {
+            "id": "q1",
+            "position": 1,
+            "points_possible": 4.0,
+            "entry_type": "Item",
+            "entry": {"title": "Question one", "item_body": "<p>What is 1 + 1?</p>"},
+        },
+        {
+            "id": "q2",
+            "position": 2,
+            "points_possible": 4.0,
+            "entry_type": "Item",
+            "entry": {"title": "Question two", "item_body": "<p>What is 2 + 2?</p>"},
+        },
+        {
+            "id": "q3",
+            "position": 3,
+            "points_possible": 4.0,
+            "entry_type": "Item",
+            "entry": {"title": "Question three", "item_body": "<p>What is 4 + 4?</p>"},
+        },
+        {
+            "id": "p1",
+            "position": 4,
+            "points_possible": 0,
+            "entry_type": "Stimulus",
+            "entry": {"title": "Passage", "item_body": "<p>Read this.</p>"},
+        },
+    ]
+    fake.submissions[20] = [
+        {
+            "id": 101,
+            "user_id": 7,
+            "workflow_state": "graded",
+            "score": 12.0,
+            "user": {"name": "Jane"},
+        },
+        {
+            "id": 102,
+            "user_id": 8,
+            "workflow_state": "graded",
+            "score": 10.0,
+            "points_deducted": 2.0,
+            "user": {"name": "Sam"},
+        },
+        {
+            "id": 103,
+            "user_id": 11,
+            "workflow_state": "graded",
+            "score": 14.0,
+            "user": {"name": "Ann"},
+        },
+        {
+            "id": 104,
+            "user_id": 12,
+            "workflow_state": "graded",
+            "score": 8.0,
+            "user": {"name": "Bob"},
+        },
+        {
+            "id": 105,
+            "user_id": 9,
+            "workflow_state": "submitted",
+            "score": None,
+            "user": {"name": "Pat"},
+        },
+        {
+            "id": 106,
+            "user_id": 13,
+            "workflow_state": "graded",
+            "score": 11.0,
+            "user": {"name": "Eve"},
+        },
+    ]
+
+    def results(scores, *, fudge=0.0):
+        return {
+            "id": "1",
+            "authoritative_result": {"fudge_points": fudge},
+        }, [
+            {"item_id": item_id, "position": pos, "score": score}
+            for item_id, pos, score in zip(
+                ("q1", "q2", "q3"), (1, 2, 3), scores, strict=True
+            )
+        ]
+
+    for sid, scores, fudge in [
+        (101, (4.0, 4.0, 4.0), 0.0),
+        (102, (4.0, 4.0, 4.0), 0.0),
+        (103, (4.0, 4.0, 4.0), 2.0),
+        (104, (4.0, None, 4.0), 0.0),
+        (106, (4.0, 4.0, 4.0), 0.0),
+    ]:
+        sub, item_results = results(scores, fudge=fudge)
+        fake.quiz_submissions[sid] = sub
+        fake.quiz_item_results[sid] = item_results
+    return fake
+
+
+def test_new_quiz_prompts_for_clos_and_maps_questions(monkeypatch):
+    fake = make_quiz_canvas()
+    patch_transport(monkeypatch, fake)
+    ui = FakeUi(
+        checkbox_answers=[
+            [1],  # course
+            [20],  # assignment
+            ["CLO1"],  # Q1 -> CLO1
+            ["CLO1", "CLO2"],  # Q2 -> split evenly
+            ["CLO1", "CLO2"],  # Q3 -> custom 75/25
+        ],
+        text_answers=["CLO1, CLO2", "75", "25"],
+        choice_answers=["even", "custom"],
+    )
+    report = RunReport()
+
+    code = run(ui, make_args(), report)
+
+    assert code == 0
+    # question-mapping prompts happened, with the question text shown
+    out = ui.console.file.getvalue()
+    assert "Q1/3" in out and "What is 1 + 1?" in out
+    assert "Q3/3" in out
+    assert not any("Passage" in prompt for prompt in ui.seen_text_prompts)
+    # the CLO question multi-select was offered for each gradable question
+    assert ui.seen_choices[2] == ["CLO1", "CLO2"]
+
+    # CLO1 = 4 (Q1) + 2 (half Q2) + 3 (75% Q3) = 9
+    # CLO2 = 2 (half Q2) + 1 (25% Q3) = 3
+    by_name = {form["assignment[name]"][0]: form for form in fake.created}
+    assert set(by_name) == {"Quiz 1 - [CLO1]", "Quiz 1 - [CLO2]"}
+    assert by_name["Quiz 1 - [CLO1]"]["assignment[points_possible]"] == ["9"]
+    assert by_name["Quiz 1 - [CLO2]"]["assignment[points_possible]"] == ["3"]
+
+    clo1_id, clo2_id = 501, 502
+    assert sorted(fake.graded) == [
+        (clo1_id, 7, "9"),
+        (clo1_id, 8, "8"),  # late penalty 2 spread evenly: -1 per CLO
+        (clo1_id, 11, "10"),  # fudge +2 spread evenly: +1 per CLO
+        (clo2_id, 7, "3"),
+        (clo2_id, 8, "2"),
+        (clo2_id, 11, "4"),
+    ]
+    # no quiz calls for the ungraded student (Pat / submission 105)
+    assert 105 not in {sid for _aid, sid in fake.quiz_requests}
+
+    stats = report.plans[0].stats
+    assert stats.graded_submissions == 5
+    assert stats.skipped_pending == 1
+    assert stats.skipped_score_mismatch == 1
+    assert stats.skipped_ungraded == 1
+    assert stats.late_penalties == 1
+    assert stats.late_penalty_points == 2.0
+    assert stats.fudge_adjustments == 1
+    assert stats.fudge_points == 2.0
+    assert stats.grades_posted == 6
+    warnings = report.plans[0].warnings
+    assert any("Bob" in w and "not graded yet" in w for w in warnings)
+    assert any("Eve" in w and "does not match" in w for w in warnings)
+
+
+def test_quiz_full_points_to_each_clo_reuses_existing_assignment(monkeypatch):
+    fake = make_canvas(
+        extra_assignments=[
+            {"id": 20, "name": "Quiz 1", "points_possible": 4.0},
+            {
+                "id": 99,
+                "name": "Quiz 1 - [CLO1]",
+                "points_possible": 4.0,
+                "published": True,
+            },
+        ]
+    )
+    fake.details[20] = {"id": 20, "name": "Quiz 1", "points_possible": 4.0}
+    fake.new_quizzes[20] = {"id": "90", "title": "Quiz 1"}
+    fake.quiz_items[20] = [
+        {
+            "id": "q1",
+            "position": 1,
+            "points_possible": 4.0,
+            "entry_type": "Item",
+            "entry": {"title": "Question one", "item_body": "<p>One question</p>"},
+        }
+    ]
+    fake.submissions[20] = [
+        {
+            "id": 201,
+            "user_id": 7,
+            "workflow_state": "graded",
+            "score": 4.0,
+            "user": {"name": "Jane"},
+        }
+    ]
+    fake.quiz_submissions[201] = {
+        "id": "1",
+        "authoritative_result": {"fudge_points": 0.0},
+    }
+    fake.quiz_item_results[201] = [{"item_id": "q1", "position": 1, "score": 3.0}]
+    # Canvas records the score; item result is also 3 -> reconcile below by using 3
+    fake.submissions[20][0]["score"] = 3.0
+    patch_transport(monkeypatch, fake)
+    ui = FakeUi(
+        checkbox_answers=[[1], [20], ["CLO1", "CLO2"]],
+        text_answers=["CLO1, CLO2"],
+        choice_answers=["full"],
+    )
+    report = RunReport()
+
+    code = run(ui, make_args(), report)
+
+    assert code == 0
+    # CLO1 reused (#99), CLO2 created (501); both get a max of 4 full points
+    assert [form["assignment[name]"][0] for form in fake.created] == ["Quiz 1 - [CLO2]"]
+    assert fake.created[0]["assignment[points_possible]"] == ["4"]
+    targets = {t.clo: t for t in report.plans[0].targets}
+    assert targets["CLO1"].existing_assignment_id == 99
+    assert targets["CLO1"].points_possible == 4.0
+    assert targets["CLO2"].points_possible == 4.0
+    assert sorted(fake.graded) == [(99, 7, "3"), (501, 7, "3")]
 
 
 # --------------------------------------------------------------------------- #
