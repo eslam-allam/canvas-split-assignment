@@ -448,6 +448,17 @@ class CanvasClient:
             if file_obj and (file_obj.get("url") or file_obj.get("id")):
                 break
             progress = report.get("progress")
+            if not isinstance(progress, dict) and report.get("progress_url"):
+                # The regular JSON API returns progress_url instead of embedding progress.
+                try:
+                    progress_payload = self._json(
+                        self._request("GET", str(report["progress_url"])),
+                        self._url(str(report["progress_url"])),
+                    )
+                except CanvasError:
+                    progress_payload = None
+                if isinstance(progress_payload, dict):
+                    progress = progress_payload
             if isinstance(progress, dict):
                 state = str(progress.get("workflow_state") or "").lower()
                 if state == "failed":
