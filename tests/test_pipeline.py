@@ -109,6 +109,10 @@ class FakeCanvas:
         self.quiz_submissions: dict[int, dict] = {}  # canvas submission id -> NQ submission
         self.quiz_item_results: dict[int, list[dict]] = {}  # canvas submission id -> results
         self.quiz_requests: list[tuple[int, int]] = []
+        self.classic_questions: dict[int, list[dict]] = {}  # quiz_id -> questions
+        self.classic_submissions: dict[int, list[dict]] = {}  # quiz_id -> quiz_submissions
+        self.classic_report_csv: str = ""
+        self.classic_report_requests: int = 0
         self.posted: dict[int, dict[int, float]] = {}  # aid -> {uid: score}
         self.progress: dict[int, dict] = {}
         self._progress_counter = 0
@@ -198,6 +202,36 @@ class FakeCanvas:
             self.published.append((aid, state))
             self.events.append(("publish", aid))
             return httpx.Response(200, json={"id": aid, "published": state})
+
+        if path == "/files/quiz_report.csv" and method == "GET":
+            return httpx.Response(
+                200, text=self.classic_report_csv, headers={"content-type": "text/csv"}
+            )
+
+        match = re.fullmatch(r"/api/v1/courses/(\d+)/quizzes/(\d+)/reports", path)
+        if match and method == "POST":
+            self.classic_report_requests += 1
+            return httpx.Response(
+                200,
+                json={
+                    "id": 1,
+                    "file": {"url": "https://canvas.test/files/quiz_report.csv"},
+                },
+            )
+
+        match = re.fullmatch(r"/api/v1/courses/(\d+)/quizzes/(\d+)/questions", path)
+        if match and method == "GET":
+            qid = int(match.group(2))
+            if qid not in self.classic_questions:
+                return httpx.Response(404, json={"errors": [{"message": "not found"}]})
+            return httpx.Response(200, json=self.classic_questions[qid])
+
+        match = re.fullmatch(r"/api/v1/courses/(\d+)/quizzes/(\d+)/submissions", path)
+        if match and method == "GET":
+            qid = int(match.group(2))
+            return httpx.Response(
+                200, json={"quiz_submissions": self.classic_submissions.get(qid, [])}
+            )
 
         match = re.fullmatch(r"/api/quiz/v1/courses/(\d+)/quizzes/(\d+)", path)
         if match and method == "GET":
@@ -867,6 +901,149 @@ def test_quiz_full_points_to_each_clo_reuses_existing_assignment(monkeypatch):
     assert targets["CLO1"].points_possible == 4.0
     assert targets["CLO2"].points_possible == 4.0
     assert sorted(fake.graded) == [(99, 7, "3"), (501, 7, "3")]
+
+
+# --------------------------------------------------------------------------- #
+# Classic Quizzes
+# --------------------------------------------------------------------------- #
+
+
+def make_classic_quiz_canvas():
+    fake = make_canvas(
+        extra_assignments=[{"id": 30, "name": "Classic Quiz", "points_possible": 12.0}]
+    )
+    fake.details[30] = {
+        "id": 30,
+        "name": "Classic Quiz",
+        "points_possible": 12.0,
+        "quiz_id": 301,
+        "submission_types": ["online_quiz"],
+    }
+    fake.classic_questions[301] = [
+        {
+            "id": 1,
+            "position": 1,
+            "question_name": "Question one",
+            "question_type": "multiple_choice_question",
+            "question_text": "<p>What is 1 + 1?</p>",
+            "points_possible": 4,
+        },
+        {
+            "id": 2,
+            "position": 2,
+            "question_name": "Question two",
+            "question_type": "multiple_choice_question",
+            "question_text": "<p>What is 2 + 2?</p>",
+            "points_possible": 4,
+        },
+        {
+            "id": 3,
+            "position": 3,
+            "question_name": "Question three",
+            "question_type": "multiple_choice_question",
+            "question_text": "<p>What is 4 + 4?</p>",
+            "points_possible": 4,
+        },
+        {
+            "id": 4,
+            "position": 4,
+            "question_name": "Read this",
+            "question_type": "text_only_question",
+            "question_text": "<p>Passage</p>",
+            "points_possible": 0,
+        },
+    ]
+    fake.submissions[30] = [
+        {"id": 301, "user_id": 7, "workflow_state": "graded", "score": 12.0,
+         "user": {"name": "Jane"}},
+        {"id": 302, "user_id": 8, "workflow_state": "graded", "score": 10.0,
+         "points_deducted": 2.0, "user": {"name": "Sam"}},
+        {"id": 303, "user_id": 11, "workflow_state": "graded", "score": 14.0,
+         "user": {"name": "Ann"}},
+        {"id": 304, "user_id": 12, "workflow_state": "graded", "score": 8.0,
+         "user": {"name": "Bob"}},
+        {"id": 305, "user_id": 9, "workflow_state": "submitted", "score": None,
+         "user": {"name": "Pat"}},
+        {"id": 306, "user_id": 13, "workflow_state": "graded", "score": 11.0,
+         "user": {"name": "Eve"}},
+    ]
+    fake.classic_submissions[301] = [
+        {"id": 1, "quiz_id": 301, "user_id": 7, "workflow_state": "complete",
+         "fudge_points": 0.0, "kept_score": 12.0},
+        {"id": 2, "quiz_id": 301, "user_id": 8, "workflow_state": "complete",
+         "fudge_points": 0.0, "kept_score": 10.0},
+        {"id": 3, "quiz_id": 301, "user_id": 11, "workflow_state": "complete",
+         "fudge_points": 2.0, "kept_score": 14.0},
+        {"id": 4, "quiz_id": 301, "user_id": 12, "workflow_state": "pending_review",
+         "fudge_points": 0.0},
+        {"id": 5, "quiz_id": 301, "user_id": 13, "workflow_state": "complete",
+         "fudge_points": 0.0, "kept_score": 11.0},
+    ]
+    header = (
+        "name,id,section,section_id,submitted,"
+        "1: What is 1 + 1?,4,"
+        "2: What is 2 + 2?,4,"
+        "3: What is 4 + 4?,4,"
+        "4: Passage,0,"
+        "n correct,n incorrect,score\n"
+    )
+    fake.classic_report_csv = header + "\n".join(
+        [
+            "Jane,7,Sec,1,2026-01-01,2,4,4,4,8,4,,0,3,0,12",
+            "Sam,8,Sec,1,2026-01-01,2,4,4,4,8,4,,0,3,0,12",
+            "Ann,11,Sec,1,2026-01-01,2,4,4,4,8,4,,0,3,0,12",
+            "Bob,12,Sec,1,2026-01-01,2,4,4,4,8,4,,0,3,0,8",
+            "Eve,13,Sec,1,2026-01-01,2,4,4,4,8,4,,0,3,0,11",
+        ]
+    )
+    return fake
+
+
+def test_classic_quiz_maps_questions_and_posts_per_clo_grades(monkeypatch):
+    fake = make_classic_quiz_canvas()
+    patch_transport(monkeypatch, fake)
+    ui = FakeUi(
+        checkbox_answers=[
+            [1],  # course
+            [30],  # assignment
+            ["CLO1"],  # Q1 -> CLO1
+            ["CLO1", "CLO2"],  # Q2 -> split evenly
+            ["CLO2"],  # Q3 -> CLO2
+        ],
+        text_answers=["CLO1, CLO2"],
+        choice_answers=["even"],
+    )
+    report = RunReport()
+
+    code = run(ui, make_args(), report)
+
+    assert code == 0
+    assert fake.classic_report_requests == 1
+    assert "Q1/3" in ui.console.file.getvalue()
+    by_name = {form["assignment[name]"][0]: form for form in fake.created}
+    assert set(by_name) == {"Classic Quiz - [CLO1]", "Classic Quiz - [CLO2]"}
+    assert by_name["Classic Quiz - [CLO1]"]["assignment[points_possible]"] == ["6"]
+    assert by_name["Classic Quiz - [CLO2]"]["assignment[points_possible]"] == ["6"]
+    assert sorted(fake.graded) == [
+        (501, 7, "6"),
+        (501, 8, "5"),  # late penalty 2 spread evenly: -1 per CLO
+        (501, 11, "7"),  # fudge +2 spread evenly: +1 per CLO
+        (502, 7, "6"),
+        (502, 8, "5"),
+        (502, 11, "7"),
+    ]
+    stats = report.plans[0].stats
+    assert stats.graded_submissions == 5
+    assert stats.skipped_pending == 1
+    assert stats.skipped_score_mismatch == 1
+    assert stats.skipped_ungraded == 1
+    assert stats.late_penalties == 1
+    assert stats.fudge_adjustments == 1
+    assert stats.fudge_points == 2.0
+    assert stats.grades_posted == 6
+    warnings = report.plans[0].warnings
+    assert any("Bob" in w and "graded/reviewed" in w for w in warnings)
+    assert any("Eve" in w and "does not match" in w for w in warnings)
 
 
 # --------------------------------------------------------------------------- #

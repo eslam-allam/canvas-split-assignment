@@ -14,6 +14,9 @@ Endpoint reference (Canvas LMS REST API):
   GET  /api/quiz/v1/courses/:course_id/quizzes/:assignment_id/items
   GET  /api/quiz/v1/courses/:course_id/quizzes/:assignment_id/submissions/:sid
   GET  /api/quiz/v1/courses/:course_id/quizzes/:assignment_id/submissions/:sid/item_results
+  GET  /api/v1/courses/:course_id/quizzes/:quiz_id/questions
+  GET  /api/v1/courses/:course_id/quizzes/:quiz_id/submissions
+  POST /api/v1/courses/:course_id/quizzes/:quiz_id/reports  (student_analysis)
 """
 
 from __future__ import annotations
@@ -380,6 +383,87 @@ class CanvasClient:
             except (TypeError, ValueError):
                 scores[user_id] = None
         return scores
+
+    # -- Classic Quizzes --------------------------------------------------- #
+
+    def list_classic_quiz_questions(
+        self, course_id: int, quiz_id: int
+    ) -> list[dict[str, Any]]:
+        return list(
+            self._paginate(
+                f"/courses/{course_id}/quizzes/{quiz_id}/questions",
+                params={"per_page": PER_PAGE},
+            )
+        )
+
+    def list_classic_quiz_submissions(
+        self, course_id: int, quiz_id: int
+    ) -> list[dict[str, Any]]:
+        path = f"/courses/{course_id}/quizzes/{quiz_id}/submissions"
+        response = self._request("GET", path, params={"include[]": ["submission", "user"]})
+        payload = self._json(response, self._url(path))
+        if isinstance(payload, dict):
+            items = payload.get("quiz_submissions") or []
+            return [item for item in items if isinstance(item, dict)]
+        if isinstance(payload, list):
+            return [item for item in payload if isinstance(item, dict)]
+        return []
+
+    def create_classic_quiz_report(self, course_id: int, quiz_id: int) -> dict[str, Any]:
+        path = f"/courses/{course_id}/quizzes/{quiz_id}/reports"
+        response = self._request(
+            "POST",
+            path,
+            params={"include[]": ["file", "progress"]},
+            data={"quiz_report[report_type]": "student_analysis"},
+        )
+        payload = self._json(response, self._url(path))
+        return payload if isinstance(payload, dict) else {}
+
+    def get_classic_quiz_report(
+        self, course_id: int, quiz_id: int, report_id: int
+    ) -> dict[str, Any]:
+        path = f"/courses/{course_id}/quizzes/{quiz_id}/reports/{report_id}"
+        response = self._request(
+            "GET", path, params={"include[]": ["file", "progress"]}
+        )
+        payload = self._json(response, self._url(path))
+        return payload if isinstance(payload, dict) else {}
+
+    def fetch_classic_quiz_report_csv(
+        self,
+        course_id: int,
+        quiz_id: int,
+        *,
+        timeout: float = 300.0,
+        interval: float = 1.0,
+    ) -> str:
+        """Generate/load the quiz's Student Analysis report and return its CSV."""
+        report = self.create_classic_quiz_report(course_id, quiz_id)
+        report_id = report.get("id")
+        deadline = time.monotonic() + timeout
+        file_obj: dict[str, Any] | None = None
+        while True:
+            file_obj = report.get("file") if isinstance(report.get("file"), dict) else None
+            if file_obj and (file_obj.get("url") or file_obj.get("id")):
+                break
+            progress = report.get("progress")
+            if isinstance(progress, dict):
+                state = str(progress.get("workflow_state") or "").lower()
+                if state == "failed":
+                    message = progress.get("message") or "unknown error"
+                    raise CanvasError(
+                        f"Canvas could not generate the quiz analysis report: {message}"
+                    )
+            if report_id is None:
+                raise CanvasError("Canvas did not return a quiz report id.")
+            if time.monotonic() >= deadline:
+                raise CanvasError("Timed out waiting for Canvas to generate the quiz report.")
+            time.sleep(interval)
+            report = self.get_classic_quiz_report(course_id, quiz_id, int(report_id))
+        url = file_obj.get("url") or f"/api/v1/files/{file_obj['id']}/download?download_frd=1"
+        response = self._request("GET", url)
+        return response.text
 
     # -- New Quizzes ------------------------------------------------------- #
 

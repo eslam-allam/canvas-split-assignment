@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import csv
 import html
+import io
 import re
 from collections.abc import Sequence
 from typing import Any
@@ -288,6 +290,89 @@ def extract_quiz_questions(items: Sequence[dict[str, Any]]) -> tuple[list[QuizQu
             )
         )
     return questions, skipped
+
+
+def extract_classic_quiz_questions(
+    questions: Sequence[dict[str, Any]],
+) -> tuple[list[QuizQuestion], int]:
+    """Return the gradable Classic Quiz questions plus a count of skipped ones."""
+    result: list[QuizQuestion] = []
+    skipped = 0
+    for index, question in enumerate(questions or []):
+        if not isinstance(question, dict):
+            skipped += 1
+            continue
+        question_type = str(question.get("question_type") or "").strip().lower()
+        try:
+            points = float(question.get("points_possible") or 0.0)
+        except (TypeError, ValueError):
+            points = 0.0
+        raw_id = question.get("id")
+        if question_type == "text_only_question" or raw_id is None or points <= 0:
+            skipped += 1
+            continue
+        try:
+            position = int(question.get("position") or index + 1)
+        except (TypeError, ValueError):
+            position = index + 1
+        title = str(question.get("question_name") or f"Question {position}").strip()
+        snippet = strip_html(str(question.get("question_text") or ""))
+        if len(snippet) > 100:
+            snippet = snippet[:97].rstrip() + "..."
+        result.append(
+            QuizQuestion(
+                item_id=str(raw_id),
+                position=position,
+                title=title or f"Question {position}",
+                snippet=snippet,
+                points_possible=points,
+            )
+        )
+    return result, skipped
+
+
+def parse_classic_quiz_report(csv_text: str) -> dict[int, dict[str, float]]:
+    """Parse a Classic Quiz ``student_analysis`` CSV report.
+
+    Returns ``{user_id: {question_id: earned_points}}``.  The report has
+    alternating columns per question: ``"<question_id>: <question text>"``
+    followed by the earned points for that question.
+    """
+    rows = list(csv.reader(io.StringIO(csv_text or "")))
+    if len(rows) < 2:
+        return {}
+    header = [str(cell).lstrip("\ufeff").strip() for cell in rows[0]]
+    lowered = [cell.lower() for cell in header]
+    id_col = next((i for i, cell in enumerate(lowered) if cell == "id"), None)
+    if id_col is None:
+        return {}
+    question_cols: dict[str, int] = {}
+    for index, cell in enumerate(header):
+        match = re.match(r"^(\d+)\s*:", cell)
+        if match and index + 1 < len(header):
+            question_cols[match.group(1)] = index + 1
+    if not question_cols:
+        return {}
+    parsed: dict[int, dict[str, float]] = {}
+    for row in rows[1:]:
+        if len(row) <= id_col:
+            continue
+        try:
+            user_id = int(str(row[id_col]).strip())
+        except ValueError:
+            continue
+        scores: dict[str, float] = {}
+        for question_id, col in question_cols.items():
+            raw = row[col].strip() if col < len(row) else ""
+            if not raw:
+                scores[question_id] = 0.0
+                continue
+            try:
+                scores[question_id] = float(raw)
+            except ValueError:
+                scores[question_id] = 0.0
+        parsed[user_id] = scores
+    return parsed
 
 
 def build_quiz_targets(

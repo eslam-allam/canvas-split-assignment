@@ -106,8 +106,12 @@ class AssignmentPlan:
     assignment_name: str
     targets: list[CloTarget] = field(default_factory=list)
     mapping: dict[str, CriterionClo] = field(default_factory=dict)
-    #: non-empty for New Quiz assignments (keyed by quiz item id)
+    #: non-empty for quiz assignments (keyed by quiz question/item id)
     quiz_items: dict[str, QuizMapping] = field(default_factory=dict)
+    #: "new" (New Quizzes) or "classic" (Classic Quizzes)
+    quiz_kind: str | None = None
+    #: Classic Quizzes quiz id (New Quizzes use the assignment id)
+    quiz_id: int | None = None
     unmatched: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)

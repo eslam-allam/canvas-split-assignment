@@ -30,9 +30,11 @@ from .scoring import (
     build_targets,
     evaluate_quiz_submission,
     evaluate_submission,
+    extract_classic_quiz_questions,
     extract_quiz_questions,
     find_clo_variants,
     format_points,
+    parse_classic_quiz_report,
 )
 from .ui import Ui, describe_pattern, render_plan, render_summary
 
@@ -336,8 +338,24 @@ def plan_quiz_assignment(
         return plan
 
     questions, ignored = extract_quiz_questions(items)
+    plan.quiz_kind = "new"
+    plan.quiz_id = assignment_id
+    return _finish_quiz_plan(
+        ui, plan, source_name, questions, ignored, existing_by_name, existing_published
+    )
+
+
+def _finish_quiz_plan(
+    ui: Ui,
+    plan: AssignmentPlan,
+    source_name: str,
+    questions: list[QuizQuestion],
+    ignored: int,
+    existing_by_name: dict[str, int],
+    existing_published: dict[str, bool] | None,
+) -> AssignmentPlan:
     if ignored:
-        plan.warnings.append(f"{ignored} passage/zero-point item(s) ignored")
+        plan.warnings.append(f"{ignored} non-question/zero-point item(s) ignored")
     if not questions:
         plan.skipped_reason = "quiz has no gradable questions"
         plan.warnings.append("has no gradable questions — skipped")
@@ -377,6 +395,38 @@ def plan_quiz_assignment(
     plan.quiz_items = {mapping.item_id: mapping for mapping in mappings}
     plan.targets = targets
     return plan
+
+
+def plan_classic_quiz_assignment(
+    ui: Ui,
+    client: CanvasClient,
+    course: CourseInfo,
+    detail: dict[str, Any],
+    existing_by_name: dict[str, int],
+    existing_published: dict[str, bool] | None = None,
+) -> AssignmentPlan:
+    """Plan a rubric-less Classic Quiz assignment."""
+    assignment_id = int(detail.get("id") or 0)
+    source_name = str(detail.get("name") or f"assignment {assignment_id}")
+    plan = AssignmentPlan(course=course, assignment_id=assignment_id, assignment_name=source_name)
+    try:
+        quiz_id = int(detail.get("quiz_id"))
+    except (TypeError, ValueError):
+        plan.errors.append("assignment has an invalid quiz_id")
+        return plan
+    plan.quiz_kind = "classic"
+    plan.quiz_id = quiz_id
+
+    try:
+        items = client.list_classic_quiz_questions(course.id, quiz_id)
+    except CanvasError as exc:
+        plan.errors.append(f"could not read the classic quiz's questions: {exc}")
+        return plan
+
+    questions, ignored = extract_classic_quiz_questions(items)
+    return _finish_quiz_plan(
+        ui, plan, source_name, questions, ignored, existing_by_name, existing_published
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -463,6 +513,38 @@ def execute_plan(
     orphan: dict[str, int] = {}
     live_clos = {t.clo for t in live_targets}
     is_quiz = plan.is_quiz
+
+    classic_report: dict[int, dict[str, float]] = {}
+    classic_submissions: dict[int, list[dict[str, Any]]] = {}
+    if is_quiz and plan.quiz_kind == "classic":
+        quiz_id = plan.quiz_id or plan.assignment_id
+        try:
+            with ui.status(f"Reading quiz submissions of '{plan.assignment_name}' …"):
+                raw_quiz_submissions = client.list_classic_quiz_submissions(course_id, quiz_id)
+        except CanvasError as exc:
+            plan.errors.append(f"could not read the classic quiz's submissions: {exc}")
+            return
+        for record in raw_quiz_submissions:
+            try:
+                uid = int(record.get("user_id"))
+            except (TypeError, ValueError):
+                continue
+            classic_submissions.setdefault(uid, []).append(record)
+        try:
+            with ui.status(
+                f"Generating the quiz analysis report for '{plan.assignment_name}' …"
+            ):
+                report_csv = client.fetch_classic_quiz_report_csv(course_id, quiz_id)
+        except CanvasError as exc:
+            plan.errors.append(f"could not get the quiz analysis report: {exc}")
+            return
+        classic_report = parse_classic_quiz_report(report_csv)
+        if not classic_report:
+            plan.warnings.append(
+                "the quiz analysis report has no per-question student rows — "
+                "no CLO grades can be computed"
+            )
+
     for submission in submissions:
         if not isinstance(submission, dict):
             continue
@@ -475,49 +557,88 @@ def execute_plan(
             if submission.get("workflow_state") != "graded":
                 stats.skipped_ungraded += 1
                 continue
-            canvas_submission_id = submission.get("id")
-            try:
-                submission_id = int(canvas_submission_id)
-            except (TypeError, ValueError):
-                submission_id = None
-            if submission_id is None:
-                stats.graded_submissions += 1
-                stats.skipped_no_items += 1
-                plan.warnings.append(
-                    f"skipped {name}: Canvas submission has no id — cannot read quiz items"
+            if plan.quiz_kind == "classic":
+                try:
+                    uid = int(submission.get("user_id"))
+                except (TypeError, ValueError):
+                    uid = None
+                scores = classic_report.get(uid) if uid is not None else None
+                if scores is None:
+                    stats.graded_submissions += 1
+                    stats.skipped_no_items += 1
+                    plan.warnings.append(
+                        f"skipped {name}: no per-question scores in the quiz report"
+                    )
+                    continue
+                item_results = [
+                    {"item_id": qid, "position": index, "score": score}
+                    for index, (qid, score) in enumerate(scores.items(), start=1)
+                ]
+                records = classic_submissions.get(uid, []) if uid is not None else []
+                complete = [
+                    r
+                    for r in records
+                    if str(r.get("workflow_state") or "").lower() == "complete"
+                ]
+                chosen = complete[-1] if complete else (records[-1] if records else None)
+                fudge = chosen.get("fudge_points") if isinstance(chosen, dict) else 0.0
+                state = (
+                    str(chosen.get("workflow_state") or "").lower()
+                    if isinstance(chosen, dict)
+                    else ""
                 )
-                continue
-            try:
-                quiz_submission = client.get_new_quiz_submission(
-                    course_id, plan.assignment_id, submission_id
+                pending_review = bool(chosen) and state != "complete"
+                evaluation = evaluate_quiz_submission(
+                    submission,
+                    plan.quiz_items,
+                    item_results,
+                    fudge_points=fudge,
+                    pending_review=pending_review,
                 )
-                item_results = client.list_new_quiz_item_results(
-                    course_id, plan.assignment_id, submission_id
+            else:
+                canvas_submission_id = submission.get("id")
+                try:
+                    submission_id = int(canvas_submission_id)
+                except (TypeError, ValueError):
+                    submission_id = None
+                if submission_id is None:
+                    stats.graded_submissions += 1
+                    stats.skipped_no_items += 1
+                    plan.warnings.append(
+                        f"skipped {name}: Canvas submission has no id — cannot read quiz items"
+                    )
+                    continue
+                try:
+                    quiz_submission = client.get_new_quiz_submission(
+                        course_id, plan.assignment_id, submission_id
+                    )
+                    item_results = client.list_new_quiz_item_results(
+                        course_id, plan.assignment_id, submission_id
+                    )
+                except CanvasError as exc:
+                    stats.graded_submissions += 1
+                    stats.skipped_no_items += 1
+                    plan.warnings.append(f"skipped {name}: could not read quiz responses: {exc}")
+                    continue
+                authoritative = (
+                    quiz_submission.get("authoritative_result")
+                    if isinstance(quiz_submission.get("authoritative_result"), dict)
+                    else {}
                 )
-            except CanvasError as exc:
-                stats.graded_submissions += 1
-                stats.skipped_no_items += 1
-                plan.warnings.append(f"skipped {name}: could not read quiz responses: {exc}")
-                continue
-            authoritative = (
-                quiz_submission.get("authoritative_result")
-                if isinstance(quiz_submission.get("authoritative_result"), dict)
-                else {}
-            )
-            fudge = authoritative.get("fudge_points")
-            auth_status = str(authoritative.get("status") or "").lower()
-            top_status = str(quiz_submission.get("status") or "").lower()
-            pending_review = bool(authoritative.get("requires_additional_review")) or (
-                auth_status not in ("", "graded")
-                or top_status in ("needs_grading", "pending_review")
-            )
-            evaluation = evaluate_quiz_submission(
-                submission,
-                plan.quiz_items,
-                item_results,
-                fudge_points=fudge,
-                pending_review=pending_review,
-            )
+                fudge = authoritative.get("fudge_points")
+                auth_status = str(authoritative.get("status") or "").lower()
+                top_status = str(quiz_submission.get("status") or "").lower()
+                pending_review = bool(authoritative.get("requires_additional_review")) or (
+                    auth_status not in ("", "graded")
+                    or top_status in ("needs_grading", "pending_review")
+                )
+                evaluation = evaluate_quiz_submission(
+                    submission,
+                    plan.quiz_items,
+                    item_results,
+                    fudge_points=fudge,
+                    pending_review=pending_review,
+                )
         else:
             evaluation = evaluate_submission(submission, plan.mapping, pattern)
         if evaluation.status == "ungraded":
@@ -848,6 +969,10 @@ def run(ui: Ui, args: argparse.Namespace, report: RunReport | None = None) -> in
             if detail.get("rubric"):
                 plan = plan_assignment(
                     course, detail, pattern, existing_by_name, existing_published
+                )
+            elif detail.get("quiz_id"):
+                plan = plan_classic_quiz_assignment(
+                    ui, client, course, detail, existing_by_name, existing_published
                 )
             else:
                 plan = plan_quiz_assignment(

@@ -15,10 +15,11 @@ For every assignment you select, the tool:
    points per CLO, and posts the totals as that student's grade in the matching
    CLO assignment.
 
-### New Quizzes without a rubric
+### Quizzes without a rubric (New Quizzes and Classic Quizzes)
 
 When a selected assignment has no rubric, the tool checks whether it is a
-Canvas **New Quiz**. If so it:
+Canvas **Classic Quiz** (`quiz_id` on the assignment) or a **New Quiz**
+(`/api/quiz/v1`). For either type it:
 
 1. lists the quiz's questions (title, text snippet, points);
 2. prompts for the quiz's CLO labels (comma-separated);
@@ -28,9 +29,15 @@ Canvas **New Quiz**. If so it:
    that add up to 100%.
 
 Each CLO's assignment points possible is the sum of the question points
-attributed to it. Student scores come from the New Quizzes item results for
-Canvas's score-to-keep attempt, using partial credit per item. The same
-grade-integrity rules apply:
+attributed to it. Student scores come from:
+
+* **New Quizzes** — item results for Canvas's score-to-keep attempt, using
+  partial credit per item;
+* **Classic Quizzes** — the quiz's Student Analysis report (generated through
+  the Quiz Reports API and parsed for per-question earned points), matched with
+  each student's kept quiz submission.
+
+The same grade-integrity rules apply:
 
 * unanswered / ungraded items skip that student with a warning;
 * item totals must reconcile with the recorded Canvas score;
@@ -42,6 +49,7 @@ grade-integrity rules apply:
 
 The New Quizzes API uses a separate token scope
 (`/api/quiz/v1/...`); if the token lacks it, the tool reports a 403 warning.
+Classic Quizzes use the standard `/api/v1/courses/:id/quizzes/...` endpoints.
 
 ### How grades are posted
 

@@ -16,10 +16,12 @@ from canvas_split_assignment.scoring import (
     clo_assignment_name,
     evaluate_quiz_submission,
     evaluate_submission,
+    extract_classic_quiz_questions,
     extract_clo,
     extract_quiz_questions,
     find_clo_variants,
     format_points,
+    parse_classic_quiz_report,
     score_assessment,
 )
 
@@ -452,6 +454,45 @@ def test_evaluate_quiz_submission_penalty_and_fudge_together():
     assert ev.penalty_applied == 1.0
     assert ev.fudge_applied == 1.0
     assert round(sum(ev.totals.values()), 2) == 8.0
+
+
+def test_extract_classic_quiz_questions_skips_text_only_and_zero_point():
+    items = [
+        {
+            "id": 11,
+            "position": 1,
+            "question_name": "Q1",
+            "question_type": "multiple_choice_question",
+            "question_text": "<p>Pick <em>one</em></p>",
+            "points_possible": 4,
+        },
+        {"id": 12, "position": 2, "question_name": "Notes", "question_type": "text_only_question",
+         "question_text": "Read this", "points_possible": 0},
+        {"id": 13, "position": 3, "question_name": "Q3", "question_type": "true_false_question",
+         "question_text": "<p>True?</p>", "points_possible": 2},
+    ]
+    questions, ignored = extract_classic_quiz_questions(items)
+    assert ignored == 1
+    assert [q.item_id for q in questions] == ["11", "13"]
+    assert questions[0].title == "Q1"
+    assert questions[0].snippet == "Pick one"
+    assert questions[0].points_possible == 4.0
+
+
+def test_parse_classic_quiz_report_maps_user_and_question_points():
+    csv_text = (
+        "name,id,section,1: What is one?,4,2: What is two?,4,score\n"
+        "Jane,7,Sec A,1,4,2,3,7\n"
+        "Bob,8,Sec A,,0,2,2,2\n"
+    )
+    parsed = parse_classic_quiz_report(csv_text)
+    assert parsed[7] == {"1": 4.0, "2": 3.0}
+    assert parsed[8] == {"1": 0.0, "2": 2.0}
+
+
+def test_parse_classic_quiz_report_returns_empty_without_id_or_questions():
+    assert parse_classic_quiz_report("") == {}
+    assert parse_classic_quiz_report("name,score\nJane,10\n") == {}
 
 
 # --------------------------------------------------------------------------- #
