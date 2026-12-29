@@ -53,20 +53,54 @@ from .ui import (
 # --------------------------------------------------------------------------- #
 
 
-def get_pattern(ui: Ui, args: argparse.Namespace) -> re.Pattern[str]:
-    provided = args.pattern
-    while True:
-        raw = provided or ui.text(
-            "Regex that captures the CLO in a rubric criterion",
-            default="",
-            instruction="e.g.  (CLO\\s*\\d+)  or  CLO[:\\s-]*(\\S+)",
-        )
-        provided = None
+NEW_PATTERN_CHOICE = "__new_pattern__"
+
+
+def choose_pattern(
+    ui: Ui,
+    assignment_name: str,
+    known_patterns: list[str],
+    args: argparse.Namespace,
+) -> re.Pattern[str]:
+    """Lazily pick the rubric CLO regex for one assignment."""
+    if args.pattern is not None:
+        raw = args.pattern
         try:
-            return re.compile(raw)
+            compiled = re.compile(raw)
         except re.error as exc:
             ui.error(f"Invalid regular expression: {exc}")
             args.pattern = None
+        else:
+            if raw not in known_patterns:
+                known_patterns.append(raw)
+                describe_pattern(ui, compiled)
+            return compiled
+
+    if known_patterns:
+        picked = ui.choice(
+            f"CLO regex for '{assignment_name}'",
+            [(pattern, pattern) for pattern in known_patterns]
+            + [("Enter a new regex…", NEW_PATTERN_CHOICE)],
+            default=known_patterns[0],
+        )
+        if picked != NEW_PATTERN_CHOICE:
+            return re.compile(str(picked))
+
+    while True:
+        raw = ui.text(
+            f"Regex that captures the CLO in a rubric criterion for '{assignment_name}'",
+            default="",
+            instruction="e.g.  (CLO\\s*\\d+)  or  CLO[:\\s-]*(\\S+)",
+        )
+        try:
+            compiled = re.compile(raw)
+        except re.error as exc:
+            ui.error(f"Invalid regular expression: {exc}")
+            continue
+        if raw not in known_patterns:
+            known_patterns.append(raw)
+            describe_pattern(ui, compiled)
+        return compiled
 
 
 def connect(ui: Ui, args: argparse.Namespace) -> tuple[CanvasClient, dict[str, Any]] | None:
@@ -187,6 +221,7 @@ def plan_assignment(
                 "(Canvas only accepts grades on published assignments)"
             )
     plan.mapping = {c.criterion_id: c for c in mapped}
+    plan.pattern = pattern.pattern
     plan.targets = targets
     return plan
 
@@ -597,7 +632,6 @@ def execute_plan(
     ui: Ui,
     client: CanvasClient,
     plan: AssignmentPlan,
-    pattern: re.Pattern[str],
     *,
     dry_run: bool = False,
 ) -> None:
@@ -672,6 +706,7 @@ def execute_plan(
     orphan: dict[str, int] = {}
     live_clos = {t.clo for t in live_targets}
     is_quiz = plan.is_quiz
+    rubric_pattern = re.compile(plan.pattern) if not is_quiz and plan.pattern else None
 
     classic_report: dict[int, dict[str, float]] = {}
     classic_submissions: dict[int, list[dict[str, Any]]] = {}
@@ -879,7 +914,8 @@ def execute_plan(
                     pending_review=pending_review,
                 )
         else:
-            evaluation = evaluate_submission(submission, plan.mapping, pattern)
+            assert rubric_pattern is not None
+            evaluation = evaluate_submission(submission, plan.mapping, rubric_pattern)
         if evaluation.status == "ungraded":
             stats.skipped_ungraded += 1
             continue
@@ -1097,7 +1133,7 @@ def run(ui: Ui, args: argparse.Namespace, report: RunReport | None = None) -> in
         report = RunReport()
     report.dry_run = bool(args.dry_run)
 
-    ui.step(1, 6, "Connect to Canvas")
+    ui.step(1, 5, "Connect to Canvas")
     connection = connect(ui, args)
     if connection is None:
         ui.warn("Aborted.")
@@ -1108,12 +1144,7 @@ def run(ui: Ui, args: argparse.Namespace, report: RunReport | None = None) -> in
         report.user = str(me.get("name") or me.get("id") or "")
         ui.ok(f"Signed in as {report.user or 'unknown user'} on {client.base_url}")
 
-        ui.step(2, 6, "CLO extraction pattern")
-        pattern = get_pattern(ui, args)
-        report.pattern = pattern.pattern
-        describe_pattern(ui, pattern)
-
-        ui.step(3, 6, "Select courses")
+        ui.step(2, 5, "Select courses")
         try:
             with ui.status("Fetching your courses …"):
                 courses = client.list_courses()
@@ -1152,7 +1183,7 @@ def run(ui: Ui, args: argparse.Namespace, report: RunReport | None = None) -> in
             ui.warn("No courses selected — nothing to do.")
             return 0
 
-        ui.step(4, 6, "Select assignments")
+        ui.step(3, 5, "Select assignments")
         work: list[tuple[CourseInfo, dict[str, Any], dict[str, int], dict[str, bool]]] = []
         for course in selected_courses:
             try:
@@ -1190,8 +1221,9 @@ def run(ui: Ui, args: argparse.Namespace, report: RunReport | None = None) -> in
             ui.warn("No assignments selected — nothing to do.")
             return 0
 
-        ui.step(5, 6, "Review plan")
+        ui.step(4, 5, "Review plan")
         prepared: list[AssignmentPlan | PendingQuizPlan] = []
+        known_patterns: list[str] = []
         for course, item, existing_by_name, existing_published in work:
             assignment_id = int(item.get("id") or 0)
             try:
@@ -1207,9 +1239,15 @@ def run(ui: Ui, args: argparse.Namespace, report: RunReport | None = None) -> in
                 prepared.append(plan)
                 continue
             if detail.get("rubric"):
+                assignment_pattern = choose_pattern(
+                    ui,
+                    str(item.get("name") or f"assignment {assignment_id}"),
+                    known_patterns,
+                    args,
+                )
                 prepared.append(
                     plan_assignment(
-                        course, detail, pattern, existing_by_name, existing_published
+                        course, detail, assignment_pattern, existing_by_name, existing_published
                     )
                 )
             elif detail.get("quiz_id"):
@@ -1277,6 +1315,9 @@ def run(ui: Ui, args: argparse.Namespace, report: RunReport | None = None) -> in
                 plan = entry
             report.plans.append(plan)
 
+        report.pattern = " | ".join(
+            dict.fromkeys(p.pattern for p in report.plans if p.pattern)
+        )
         processable = [p for p in report.plans if p.is_processable]
         if not processable:
             ui.error("None of the selected assignments has a usable rubric — nothing to do.")
@@ -1286,7 +1327,7 @@ def run(ui: Ui, args: argparse.Namespace, report: RunReport | None = None) -> in
 
         if args.dry_run:
             for plan in report.plans:
-                execute_plan(ui, client, plan, pattern, dry_run=True)
+                execute_plan(ui, client, plan, dry_run=True)
             render_summary(ui, report)
             ui.console.print(
                 Panel(
@@ -1316,9 +1357,9 @@ def run(ui: Ui, args: argparse.Namespace, report: RunReport | None = None) -> in
                 ui.warn("Aborted before any change was made.")
                 return 0
 
-        ui.step(6, 6, "Apply changes")
+        ui.step(5, 5, "Apply changes")
         for plan in report.plans:
-            execute_plan(ui, client, plan, pattern)
+            execute_plan(ui, client, plan)
 
         render_summary(ui, report)
         has_errors = bool(report.errors) or any(p.errors for p in report.plans)

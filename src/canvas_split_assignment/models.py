@@ -126,6 +126,8 @@ class AssignmentPlan:
     quiz_kind: str | None = None
     #: Classic Quizzes quiz id (New Quizzes use the assignment id)
     quiz_id: int | None = None
+    #: rubric CLO regex chosen for this assignment (empty for quizzes)
+    pattern: str = ""
     #: item ids of every gradable quiz question, in report order
     quiz_question_order: list[str] = field(default_factory=list)
     unmatched: list[str] = field(default_factory=list)

@@ -127,15 +127,19 @@ You will be prompted for:
    trailing `/api/v1` is fixed for you; `CANVAS_BASE_URL` is offered as default).
 2. **Access token** — a Canvas API token with grading rights
    (`CANVAS_ACCESS_TOKEN` is offered if set).
-3. **CLO regex** — a pattern that captures just the CLO in a rubric criterion's
-   description, e.g. `(CLO\s*\d+)` or `CLO[:\s-]*(\S+)`. Group 1 is used as the
-   CLO (the whole match if the pattern has no group). The criterion's
-   `description` is tried first, then `long_description`.
-4. **Courses** — multi-select (space to toggle, enter to confirm). Archived /
+3. **Courses** — multi-select (space to toggle, enter to confirm). Archived /
    concluded courses are hidden by default (Canvas returns them for teacher-type
    accounts; `--all-courses` includes them, marked `[archived]`). Unpublished
    courses are shown and marked `[unpublished]`.
-5. **Assignments** — multi-select per course; assignments with a rubric are marked.
+4. **Assignments** — multi-select per course; assignments with a rubric are marked.
+
+For each selected **rubric assignment**, the tool lazily asks for a CLO regex
+that captures just the CLO in a criterion's description, e.g. `(CLO\s*\d+)` or
+`CLO[:\s-]*(\S+)`. Group 1 is used as the CLO (the whole match if the pattern
+has no group). The criterion's `description` is tried first, then
+`long_description`. On the next rubric assignment, previously used patterns are
+offered as a choice list with an option to enter a new one. Quiz assignments
+never prompt for a regex.
 
 Then review the plan and confirm. A full summary (created/reused assignments,
 students graded, points posted, warnings, errors) is printed at the end.
@@ -146,7 +150,7 @@ students graded, points posted, warnings, errors) is printed at the end.
 | --- | --- |
 | `--url URL` | Canvas base URL (skips the prompt) |
 | `--token TOKEN` | Canvas API access token (skips the prompt) |
-| `--pattern REGEX` | CLO capture pattern (skips the prompt) |
+| `--pattern REGEX` | CLO capture pattern for all rubric assignments (skips the pattern prompts) |
 | `--dry-run` | build the plan and project results without creating assignments or posting grades |
 | `--all-courses` | also list archived/concluded courses (hidden by default) |
 | `--yes` | skip the final confirmation prompt |

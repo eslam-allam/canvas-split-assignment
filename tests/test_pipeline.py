@@ -672,6 +672,72 @@ def test_assignment_without_rubric_is_skipped_with_warning(monkeypatch):
     assert any("no rubric" in w for w in report.plans[0].warnings)
 
 
+def test_rubric_patterns_are_asked_lazily_and_reused(monkeypatch):
+    fake = make_canvas(
+        extra_assignments=[
+            {"id": 11, "name": "Homework 2", "points_possible": 20.0, "rubric": RUBRIC}
+        ]
+    )
+    fake.details[11] = {
+        "id": 11,
+        "name": "Homework 2",
+        "points_possible": 20.0,
+        "use_rubric_for_grading": True,
+        "rubric": RUBRIC,
+    }
+    fake.submissions[11] = SUBMISSIONS
+    patch_transport(monkeypatch, fake)
+    ui = FakeUi(
+        checkbox_answers=[[1], [10, 11]],
+        text_answers=[r"(CLO\s*\d+)"],
+        choice_answers=[r"(CLO\s*\d+)"],
+    )
+    report = RunReport()
+
+    code = run(ui, make_args(pattern=None), report)
+
+    assert code == 0
+    assert len(report.plans) == 2
+    assert all(p.pattern == r"(CLO\s*\d+)" for p in report.plans)
+    assert ui.text_answers == []
+    assert ui.choice_answers == []
+    assert "Homework 1" in ui.seen_text_prompts[0]
+    assert "Homework 2" in ui.seen_choice_prompts[0]
+
+
+def test_rubric_second_assignment_can_enter_a_new_pattern(monkeypatch):
+    fake = make_canvas(
+        extra_assignments=[
+            {"id": 11, "name": "Homework 2", "points_possible": 20.0, "rubric": RUBRIC}
+        ]
+    )
+    fake.details[11] = {
+        "id": 11,
+        "name": "Homework 2",
+        "points_possible": 20.0,
+        "use_rubric_for_grading": True,
+        "rubric": RUBRIC,
+    }
+    fake.submissions[11] = SUBMISSIONS
+    patch_transport(monkeypatch, fake)
+    from canvas_split_assignment.cli import NEW_PATTERN_CHOICE
+
+    ui = FakeUi(
+        checkbox_answers=[[1], [10, 11]],
+        text_answers=[r"(CLO\s*\d+)", r"CLO\s*(\d+)"],
+        choice_answers=[NEW_PATTERN_CHOICE],
+    )
+    report = RunReport()
+
+    code = run(ui, make_args(pattern=None), report)
+
+    assert code == 0
+    assert [p.pattern for p in report.plans] == [r"(CLO\s*\d+)", r"CLO\s*(\d+)"]
+    assert "Homework 2" in ui.seen_choice_prompts[0]
+    assert ui.text_answers == []
+    assert ui.choice_answers == []
+
+
 def test_criteria_without_clo_are_excluded_and_warned(monkeypatch):
     fake = make_canvas()
     fake.details[10] = {
@@ -833,9 +899,11 @@ def test_new_quiz_prompts_for_clos_and_maps_questions(monkeypatch):
     )
     report = RunReport()
 
-    code = run(ui, make_args(), report)
+    code = run(ui, make_args(pattern=None), report)
 
     assert code == 0
+    # quiz-only selection never asks for a rubric regex
+    assert ui.seen_text_prompts[0].startswith("CLO labels for")
     # question-mapping prompts happened, with the question text shown
     out = ui.console.file.getvalue()
     assert "Q1/3" in out and "What is 1 + 1?" in out
