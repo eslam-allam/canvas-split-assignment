@@ -978,6 +978,9 @@ def test_shared_quiz_settings_are_asked_once_for_identical_quizzes(monkeypatch):
     assert any(
         "reused the shared CLO settings" in w for w in report.plans[1].warnings
     )
+    out = ui.console.file.getvalue()
+    assert "grouping suggestions" in out
+    assert "Thermo" in out and "Fluids" in out
     # First quiz asked for mapping; second reused it without extra prompts.
     assert not ui.checkbox_answers
 

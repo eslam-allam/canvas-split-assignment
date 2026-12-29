@@ -39,7 +39,13 @@ from .scoring import (
     parse_classic_quiz_report,
     parse_new_quiz_student_analysis,
 )
-from .ui import Ui, describe_pattern, render_plan, render_summary
+from .ui import (
+    Ui,
+    describe_pattern,
+    render_group_suggestions,
+    render_plan,
+    render_summary,
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -1227,21 +1233,32 @@ def run(ui: Ui, args: argparse.Namespace, report: RunReport | None = None) -> in
             if isinstance(entry, PendingQuizPlan) and entry.questions:
                 key = _quiz_question_signature(entry.questions)
                 quiz_groups.setdefault(key, []).append(entry)
-        for group in quiz_groups.values():
-            if len(group) < 2:
-                continue
-            listing = "; ".join(
-                f"{pending.plan.course.label} / {pending.plan.assignment_name}"
-                for pending in group
+        suggestions = [group for group in quiz_groups.values() if len(group) >= 2]
+        if suggestions:
+            render_group_suggestions(
+                ui,
+                [
+                    [
+                        (
+                            pending.plan.course.label,
+                            pending.plan.assignment_name,
+                            len(pending.questions),
+                            sum(q.points_possible for q in pending.questions),
+                        )
+                        for pending in group
+                    ]
+                    for group in suggestions
+                ],
             )
-            if ui.confirm(
-                f"Found {len(group)} identical quiz assignments: {listing}. "
-                "Group them and use the same CLO settings?",
-                default=True,
-            ):
-                shared_settings = SharedQuizSettings()
-                for pending in group:
-                    pending.shared_settings = shared_settings
+            for index, group in enumerate(suggestions, start=1):
+                if ui.confirm(
+                    f"Group suggestion {index} ({len(group)} identical assignments) "
+                    "and use the same CLO settings?",
+                    default=True,
+                ):
+                    shared_settings = SharedQuizSettings()
+                    for pending in group:
+                        pending.shared_settings = shared_settings
 
         report.plans = []
         for entry in prepared:

@@ -177,6 +177,36 @@ def describe_pattern(ui: Ui, pattern: re.Pattern[str]) -> None:
 # --------------------------------------------------------------------------- #
 
 
+def render_group_suggestions(
+    ui: Ui, groups: Sequence[Sequence[tuple[str, str, int, float]]]
+) -> None:
+    """Show identical-quiz grouping suggestions as a readable table."""
+    table = Table(
+        box=box.SIMPLE_HEAVY,
+        header_style="bold cyan",
+        title="Identical quiz assignments — grouping suggestions",
+        title_style="bold",
+    )
+    table.add_column("#", justify="right")
+    table.add_column("Course")
+    table.add_column("Assignment", overflow="fold")
+    table.add_column("Questions", justify="right")
+    table.add_column("Points", justify="right")
+    for index, group in enumerate(groups, start=1):
+        for row_index, (course, assignment, question_count, points) in enumerate(group):
+            first = row_index == 0
+            table.add_row(
+                str(index) if first else "",
+                escape(course),
+                escape(assignment),
+                str(question_count) if first else "",
+                format_points(points) if first else "",
+            )
+        if index < len(groups):
+            table.add_section()
+    ui.console.print(table)
+
+
 def render_plan(ui: Ui, plans: Sequence[AssignmentPlan]) -> None:
     table = Table(
         box=box.SIMPLE_HEAVY,
