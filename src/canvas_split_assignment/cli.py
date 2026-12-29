@@ -16,6 +16,7 @@ from rich.panel import Panel
 
 from .api import CanvasClient, normalize_base_url
 from .errors import CanvasAPIError, CanvasAuthError, CanvasError
+from .pattern_picker import pick_pattern_interactive
 from .models import (
     AssignmentPlan,
     AssignmentRunStats,
@@ -54,6 +55,7 @@ from .ui import (
 
 
 NEW_PATTERN_CHOICE = "__new_pattern__"
+PICK_FROM_RUBRIC_CHOICE = "__pick_from_rubric__"
 
 
 def choose_pattern(
@@ -61,6 +63,7 @@ def choose_pattern(
     assignment_name: str,
     known_patterns: list[str],
     args: argparse.Namespace,
+    rubric: list[dict[str, Any]] | None = None,
 ) -> re.Pattern[str]:
     """Lazily pick the rubric CLO regex for one assignment."""
     if args.pattern is not None:
@@ -76,15 +79,24 @@ def choose_pattern(
                 describe_pattern(ui, compiled)
             return compiled
 
-    if known_patterns:
-        picked = ui.choice(
-            f"CLO regex for '{assignment_name}'",
-            [(pattern, pattern) for pattern in known_patterns]
-            + [("Enter a new regex…", NEW_PATTERN_CHOICE)],
-            default=known_patterns[0],
-        )
-        if picked != NEW_PATTERN_CHOICE:
-            return re.compile(str(picked))
+    choices = [(pattern, pattern) for pattern in known_patterns]
+    choices.append(("Pick from this rubric (interactive)…", PICK_FROM_RUBRIC_CHOICE))
+    choices.append(("Enter a new regex…", NEW_PATTERN_CHOICE))
+    picked = ui.choice(
+        f"CLO regex for '{assignment_name}'",
+        choices,
+        default=known_patterns[0] if known_patterns else PICK_FROM_RUBRIC_CHOICE,
+    )
+    if picked == PICK_FROM_RUBRIC_CHOICE:
+        generated = pick_pattern_interactive(rubric or [])
+        if generated:
+            if generated not in known_patterns:
+                known_patterns.append(generated)
+                describe_pattern(ui, re.compile(generated))
+            return re.compile(generated)
+        ui.warn("Interactive picker cancelled — enter a regex manually.")
+    elif picked != NEW_PATTERN_CHOICE:
+        return re.compile(str(picked))
 
     while True:
         raw = ui.text(
@@ -1244,6 +1256,7 @@ def run(ui: Ui, args: argparse.Namespace, report: RunReport | None = None) -> in
                     str(item.get("name") or f"assignment {assignment_id}"),
                     known_patterns,
                     args,
+                    detail.get("rubric") if isinstance(detail.get("rubric"), list) else [],
                 )
                 prepared.append(
                     plan_assignment(

@@ -687,10 +687,12 @@ def test_rubric_patterns_are_asked_lazily_and_reused(monkeypatch):
     }
     fake.submissions[11] = SUBMISSIONS
     patch_transport(monkeypatch, fake)
+    from canvas_split_assignment.cli import NEW_PATTERN_CHOICE
+
     ui = FakeUi(
         checkbox_answers=[[1], [10, 11]],
         text_answers=[r"(CLO\s*\d+)"],
-        choice_answers=[r"(CLO\s*\d+)"],
+        choice_answers=[NEW_PATTERN_CHOICE, r"(CLO\s*\d+)"],
     )
     report = RunReport()
 
@@ -701,8 +703,9 @@ def test_rubric_patterns_are_asked_lazily_and_reused(monkeypatch):
     assert all(p.pattern == r"(CLO\s*\d+)" for p in report.plans)
     assert ui.text_answers == []
     assert ui.choice_answers == []
+    assert "Homework 1" in ui.seen_choice_prompts[0]
+    assert "Homework 2" in ui.seen_choice_prompts[1]
     assert "Homework 1" in ui.seen_text_prompts[0]
-    assert "Homework 2" in ui.seen_choice_prompts[0]
 
 
 def test_rubric_second_assignment_can_enter_a_new_pattern(monkeypatch):
@@ -725,7 +728,7 @@ def test_rubric_second_assignment_can_enter_a_new_pattern(monkeypatch):
     ui = FakeUi(
         checkbox_answers=[[1], [10, 11]],
         text_answers=[r"(CLO\s*\d+)", r"CLO\s*(\d+)"],
-        choice_answers=[NEW_PATTERN_CHOICE],
+        choice_answers=[NEW_PATTERN_CHOICE, NEW_PATTERN_CHOICE],
     )
     report = RunReport()
 
@@ -733,9 +736,36 @@ def test_rubric_second_assignment_can_enter_a_new_pattern(monkeypatch):
 
     assert code == 0
     assert [p.pattern for p in report.plans] == [r"(CLO\s*\d+)", r"CLO\s*(\d+)"]
-    assert "Homework 2" in ui.seen_choice_prompts[0]
+    assert "Homework 2" in ui.seen_choice_prompts[1]
     assert ui.text_answers == []
     assert ui.choice_answers == []
+
+
+def test_rubric_can_use_interactive_picker(monkeypatch):
+    fake = make_canvas()
+    patch_transport(monkeypatch, fake)
+    from canvas_split_assignment.cli import PICK_FROM_RUBRIC_CHOICE
+    import canvas_split_assignment.cli as cli_module
+
+    seen_rubrics = []
+
+    def fake_picker(rubric):
+        seen_rubrics.append(rubric)
+        return r"(CLO\s*\d+)"
+
+    monkeypatch.setattr(cli_module, "pick_pattern_interactive", fake_picker)
+    ui = FakeUi(
+        checkbox_answers=[[1], [10]],
+        choice_answers=[PICK_FROM_RUBRIC_CHOICE],
+    )
+    report = RunReport()
+
+    code = run(ui, make_args(pattern=None), report)
+
+    assert code == 0
+    assert report.plans[0].pattern == r"(CLO\s*\d+)"
+    assert seen_rubrics == [RUBRIC]
+    assert ui.text_answers == []
 
 
 def test_criteria_without_clo_are_excluded_and_warned(monkeypatch):

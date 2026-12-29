@@ -137,9 +137,14 @@ For each selected **rubric assignment**, the tool lazily asks for a CLO regex
 that captures just the CLO in a criterion's description, e.g. `(CLO\s*\d+)` or
 `CLO[:\s-]*(\S+)`. Group 1 is used as the CLO (the whole match if the pattern
 has no group). The criterion's `description` is tried first, then
-`long_description`. On the next rubric assignment, previously used patterns are
-offered as a choice list with an option to enter a new one. Quiz assignments
-never prompt for a regex.
+`long_description`.
+
+The pattern prompt always offers **Pick from this rubric (interactive)**: use
+the arrow keys to choose a rubric criterion and highlight the CLO part, and the
+tool generates the regex automatically and shows a live preview of what it
+captures across all criteria before you accept. Previously used patterns are
+also offered as a choice list, along with an option to enter a new pattern
+manually. Quiz assignments never prompt for a regex.
 
 Then review the plan and confirm. A full summary (created/reused assignments,
 students graded, points posted, warnings, errors) is printed at the end.
