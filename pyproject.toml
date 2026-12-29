@@ -1,6 +1,6 @@
 [project]
 name = "canvas-split-assignment"
-version = "0.1.0"
+version = "0.2.0"
 description = "Split rubric-graded Canvas assignments into one 'No Submission' assignment per CLO and post per-student CLO totals"
 readme = "README.md"
 authors = [

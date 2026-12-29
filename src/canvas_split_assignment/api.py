@@ -34,7 +34,7 @@ from .scoring import format_points
 
 API_PREFIX = "/api/v1"
 PER_PAGE = 100
-USER_AGENT = "canvas-split-assignment/0.1"
+USER_AGENT = "canvas-split-assignment/0.2"
 
 #: Attempts for idempotent requests (GET / PUT).
 GET_ATTEMPTS = 5
