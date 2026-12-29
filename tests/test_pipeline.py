@@ -938,6 +938,89 @@ def test_quiz_full_points_to_each_clo_reuses_existing_assignment(monkeypatch):
     assert sorted(fake.graded) == [(99, 7, "3"), (501, 7, "3")]
 
 
+def test_shared_quiz_settings_are_asked_once_for_identical_quizzes(monkeypatch):
+    fake = make_quiz_canvas()
+    # Same quiz copied into the second course (different assignment id).
+    fake.assignments[2].append(
+        {"id": 21, "name": "Quiz 1", "points_possible": 12.0}
+    )
+    fake.details[21] = {"id": 21, "name": "Quiz 1", "points_possible": 12.0}
+    fake.new_quizzes[21] = {"id": "91", "title": "Quiz 1"}
+    fake.quiz_items[21] = fake.quiz_items[20]
+    fake.submissions[21] = fake.submissions[20]
+    patch_transport(monkeypatch, fake)
+    ui = FakeUi(
+        checkbox_answers=[
+            [1, 2],  # courses
+            [20],  # assignment in course 1
+            [21],  # assignment in course 2
+            ["CLO1"],  # Q1 of the first quiz
+            ["CLO2"],  # Q2 of the first quiz
+            [],  # Q3 not mapped
+        ],
+        text_answers=["CLO1, CLO2"],
+        confirm_answers=[True],  # same settings for all selected assignments
+    )
+    report = RunReport()
+
+    code = run(ui, make_args(), report)
+
+    assert code == 0
+    assert ui.confirm_answers == []
+    assert len(report.plans) == 2
+    for plan in report.plans:
+        targets = {t.clo: t for t in plan.targets}
+        assert set(targets) == {"CLO1", "CLO2"}
+        assert targets["CLO1"].points_possible == 4.0
+        assert targets["CLO2"].points_possible == 4.0
+        assert plan.stats.grades_posted == 6
+        assert not plan.errors
+    assert any(
+        "reused the shared CLO settings" in w for w in report.plans[1].warnings
+    )
+    # First quiz asked for mapping; second reused it without extra prompts.
+    assert not ui.checkbox_answers
+
+
+def test_quizzes_with_different_question_points_are_not_grouped(monkeypatch):
+    fake = make_quiz_canvas()
+    fake.assignments[2].append(
+        {"id": 21, "name": "Quiz 1", "points_possible": 13.0}
+    )
+    fake.details[21] = {"id": 21, "name": "Quiz 1", "points_possible": 13.0}
+    fake.new_quizzes[21] = {"id": "91", "title": "Quiz 1"}
+    changed_items = [dict(item) for item in fake.quiz_items[20]]
+    changed_items[0] = {**changed_items[0], "points_possible": 5.0}
+    fake.quiz_items[21] = changed_items
+    fake.submissions[21] = fake.submissions[20]
+    patch_transport(monkeypatch, fake)
+    ui = FakeUi(
+        checkbox_answers=[
+            [1, 2],
+            [20],
+            [21],
+            ["CLO1"], ["CLO2"], [],  # first quiz mapping
+            ["CLO1"], ["CLO2"], [],  # second quiz mapping (asked again)
+        ],
+        text_answers=["CLO1, CLO2", "CLO1, CLO2"],
+    )
+    report = RunReport()
+
+    code = run(ui, make_args(), report)
+
+    assert code == 0
+    # differ in question points -> no grouping prompt, mappings asked twice
+    assert len(report.plans) == 2
+    assert report.plans[0].targets[0].points_possible == 4.0
+    assert report.plans[1].targets[0].points_possible == 5.0
+    assert not any(
+        "reused the shared CLO settings" in w
+        for plan in report.plans
+        for w in plan.warnings
+    )
+    # FakeUi.confirm raises when called with no queued answer, proving no group prompt.
+
+
 def test_new_quiz_falls_back_to_student_analysis_report(monkeypatch):
     fake = make_quiz_canvas()
     fake.nq_submissions_unavailable = True

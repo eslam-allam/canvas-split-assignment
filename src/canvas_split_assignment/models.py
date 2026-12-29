@@ -49,6 +49,8 @@ class QuizQuestion:
     points_possible: float
     #: New Quizzes question-entry id (used by the Student Analysis report)
     entry_id: str | None = None
+    #: full normalized question text, used to verify identical quizzes
+    content_key: str = ""
 
 
 @dataclass(frozen=True)

@@ -28,6 +28,10 @@ Canvas **Classic Quiz** (`quiz_id` on the assignment) or a **New Quiz**
    evenly**, give **full points to each CLO**, or enter **custom percentages**
    that add up to 100%.
 
+When several selected assignments are quizzes with identical questions and
+question points, the tool offers to group them so the CLO labels and
+question-to-CLO mapping are asked only once for the group.
+
 Each CLO's assignment points possible is the sum of the question points
 attributed to it. Student scores come from:
 

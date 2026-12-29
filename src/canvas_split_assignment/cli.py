@@ -8,6 +8,7 @@ import os
 import re
 import sys
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from typing import Any
 
 from rich import box
@@ -265,13 +266,59 @@ def ask_question_shares(ui: Ui, selected: list[str]) -> dict[str, float]:
         return shares
 
 
+@dataclass
+class SharedQuizSettings:
+    """CLO labels and per-question mappings keyed by quiz question layout."""
+
+    entries: dict[
+        tuple[tuple[str, float, str], ...],
+        tuple[list[str], list[dict[str, float] | None]],
+    ] = field(default_factory=dict)
+
+
+def _quiz_question_signature(
+    questions: list[QuizQuestion],
+) -> tuple[tuple[str, float, str], ...]:
+    """Identity of a quiz for grouping: question texts/titles and points."""
+    return tuple(
+        (
+            question.title,
+            round(question.points_possible, 4),
+            question.content_key or question.snippet,
+        )
+        for question in questions
+    )
+
+
+def _mappings_from_selections(
+    questions: list[QuizQuestion],
+    selections: list[dict[str, float] | None],
+) -> list[QuizMapping]:
+    mappings: list[QuizMapping] = []
+    for question, shares in zip(questions, selections):
+        if not shares:
+            continue
+        mappings.append(
+            QuizMapping(
+                item_id=question.item_id,
+                position=question.position,
+                title=question.title,
+                points_possible=question.points_possible,
+                shares=dict(shares),
+                entry_id=question.entry_id,
+            )
+        )
+    return mappings
+
+
 def prompt_quiz_mapping(
     ui: Ui, quiz_name: str, questions: list[QuizQuestion]
-) -> list[QuizMapping]:
+) -> tuple[list[QuizMapping], list[str], list[dict[str, float] | None]]:
     """Ask for the quiz's CLOs, then map each question to one or more of them."""
     clos = ask_quiz_clos(ui, quiz_name)
     ui.info(f"{len(questions)} question(s) — map each to its CLO(s), or select none to skip it")
     mappings: list[QuizMapping] = []
+    selections: list[dict[str, float] | None] = []
     for index, question in enumerate(questions, start=1):
         heading = (
             f"Q{index}/{len(questions)} · {question.title} · "
@@ -287,8 +334,10 @@ def prompt_quiz_mapping(
         )
         if not picked:
             ui.info("Not mapped — excluded from CLO totals")
+            selections.append(None)
             continue
         shares = ask_question_shares(ui, picked)
+        selections.append(shares)
         mappings.append(
             QuizMapping(
                 item_id=question.item_id,
@@ -299,18 +348,30 @@ def prompt_quiz_mapping(
                 entry_id=question.entry_id,
             )
         )
-    return mappings
+    return mappings, clos, selections
 
 
-def plan_quiz_assignment(
-    ui: Ui,
+@dataclass
+class PendingQuizPlan:
+    """A quiz whose questions are loaded but whose CLO mapping is deferred."""
+
+    plan: AssignmentPlan
+    source_name: str
+    questions: list[QuizQuestion]
+    ignored: int
+    existing_by_name: dict[str, int]
+    existing_published: dict[str, bool] | None
+    shared_settings: SharedQuizSettings | None = None
+
+
+def prepare_quiz_assignment(
     client: CanvasClient,
     course: CourseInfo,
     detail: dict[str, Any],
     existing_by_name: dict[str, int],
     existing_published: dict[str, bool] | None = None,
-) -> AssignmentPlan:
-    """Plan a rubric-less New Quiz assignment (or skip it if it is not one)."""
+) -> AssignmentPlan | PendingQuizPlan:
+    """Load a rubric-less New Quiz assignment (or skip it if it is not one)."""
     assignment_id = int(detail.get("id") or 0)
     source_name = str(detail.get("name") or f"assignment {assignment_id}")
     plan = AssignmentPlan(course=course, assignment_id=assignment_id, assignment_name=source_name)
@@ -343,8 +404,13 @@ def plan_quiz_assignment(
     questions, ignored = extract_quiz_questions(items)
     plan.quiz_kind = "new"
     plan.quiz_id = assignment_id
-    return _finish_quiz_plan(
-        ui, plan, source_name, questions, ignored, existing_by_name, existing_published
+    return PendingQuizPlan(
+        plan=plan,
+        source_name=source_name,
+        questions=questions,
+        ignored=ignored,
+        existing_by_name=existing_by_name,
+        existing_published=existing_published,
     )
 
 
@@ -356,6 +422,7 @@ def _finish_quiz_plan(
     ignored: int,
     existing_by_name: dict[str, int],
     existing_published: dict[str, bool] | None,
+    shared_settings: SharedQuizSettings | None = None,
 ) -> AssignmentPlan:
     if ignored:
         plan.warnings.append(f"{ignored} non-question/zero-point item(s) ignored")
@@ -364,7 +431,17 @@ def _finish_quiz_plan(
         plan.warnings.append("has no gradable questions — skipped")
         return plan
 
-    mappings = prompt_quiz_mapping(ui, source_name, questions)
+    signature = _quiz_question_signature(questions)
+    if shared_settings is not None and signature in shared_settings.entries:
+        _clos, selections = shared_settings.entries[signature]
+        mappings = _mappings_from_selections(questions, selections)
+        plan.warnings.append(
+            "reused the shared CLO settings from an earlier identical quiz"
+        )
+    else:
+        mappings, clos, selections = prompt_quiz_mapping(ui, source_name, questions)
+        if shared_settings is not None and mappings:
+            shared_settings.entries[signature] = (clos, selections)
     if not mappings:
         plan.skipped_reason = "no quiz question mapped to a CLO"
         plan.warnings.append("no quiz question was mapped to a CLO — skipped")
@@ -401,15 +478,14 @@ def _finish_quiz_plan(
     return plan
 
 
-def plan_classic_quiz_assignment(
-    ui: Ui,
+def prepare_classic_quiz_assignment(
     client: CanvasClient,
     course: CourseInfo,
     detail: dict[str, Any],
     existing_by_name: dict[str, int],
     existing_published: dict[str, bool] | None = None,
-) -> AssignmentPlan:
-    """Plan a rubric-less Classic Quiz assignment."""
+) -> AssignmentPlan | PendingQuizPlan:
+    """Load a rubric-less Classic Quiz assignment."""
     assignment_id = int(detail.get("id") or 0)
     source_name = str(detail.get("name") or f"assignment {assignment_id}")
     plan = AssignmentPlan(course=course, assignment_id=assignment_id, assignment_name=source_name)
@@ -428,8 +504,13 @@ def plan_classic_quiz_assignment(
         return plan
 
     questions, ignored = extract_classic_quiz_questions(items)
-    return _finish_quiz_plan(
-        ui, plan, source_name, questions, ignored, existing_by_name, existing_published
+    return PendingQuizPlan(
+        plan=plan,
+        source_name=source_name,
+        questions=questions,
+        ignored=ignored,
+        existing_by_name=existing_by_name,
+        existing_published=existing_published,
     )
 
 
@@ -1104,6 +1185,7 @@ def run(ui: Ui, args: argparse.Namespace, report: RunReport | None = None) -> in
             return 0
 
         ui.step(5, 6, "Review plan")
+        prepared: list[AssignmentPlan | PendingQuizPlan] = []
         for course, item, existing_by_name, existing_published in work:
             assignment_id = int(item.get("id") or 0)
             try:
@@ -1116,20 +1198,66 @@ def run(ui: Ui, args: argparse.Namespace, report: RunReport | None = None) -> in
                     assignment_name=str(item.get("name")),
                 )
                 plan.errors.append(f"could not read the assignment: {exc}")
-                report.plans.append(plan)
+                prepared.append(plan)
                 continue
             if detail.get("rubric"):
-                plan = plan_assignment(
-                    course, detail, pattern, existing_by_name, existing_published
+                prepared.append(
+                    plan_assignment(
+                        course, detail, pattern, existing_by_name, existing_published
+                    )
                 )
             elif detail.get("quiz_id"):
-                plan = plan_classic_quiz_assignment(
-                    ui, client, course, detail, existing_by_name, existing_published
+                prepared.append(
+                    prepare_classic_quiz_assignment(
+                        client, course, detail, existing_by_name, existing_published
+                    )
                 )
             else:
-                plan = plan_quiz_assignment(
-                    ui, client, course, detail, existing_by_name, existing_published
+                prepared.append(
+                    prepare_quiz_assignment(
+                        client, course, detail, existing_by_name, existing_published
+                    )
                 )
+
+        # Verify which selected quiz assignments are identical and offer to group them.
+        quiz_groups: dict[
+            tuple[tuple[str, float, str], ...], list[PendingQuizPlan]
+        ] = {}
+        for entry in prepared:
+            if isinstance(entry, PendingQuizPlan) and entry.questions:
+                key = _quiz_question_signature(entry.questions)
+                quiz_groups.setdefault(key, []).append(entry)
+        for group in quiz_groups.values():
+            if len(group) < 2:
+                continue
+            listing = "; ".join(
+                f"{pending.plan.course.label} / {pending.plan.assignment_name}"
+                for pending in group
+            )
+            if ui.confirm(
+                f"Found {len(group)} identical quiz assignments: {listing}. "
+                "Group them and use the same CLO settings?",
+                default=True,
+            ):
+                shared_settings = SharedQuizSettings()
+                for pending in group:
+                    pending.shared_settings = shared_settings
+
+        report.plans = []
+        for entry in prepared:
+            if isinstance(entry, PendingQuizPlan):
+                plan = _finish_quiz_plan(
+                    ui,
+                    entry.plan,
+                    entry.source_name,
+                    entry.questions,
+                    entry.ignored,
+                    entry.existing_by_name,
+                    entry.existing_published,
+                    entry.shared_settings,
+                )
+            else:
+                plan = entry
             report.plans.append(plan)
 
         processable = [p for p in report.plans if p.is_processable]

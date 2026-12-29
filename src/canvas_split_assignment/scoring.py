@@ -278,7 +278,8 @@ def extract_quiz_questions(items: Sequence[dict[str, Any]]) -> tuple[list[QuizQu
         except (TypeError, ValueError):
             position = index + 1
         title = str(entry.get("title") or f"Question {position}").strip()
-        snippet = strip_html(str(entry.get("item_body") or ""))
+        content = strip_html(str(entry.get("item_body") or ""))
+        snippet = content
         if len(snippet) > 100:
             snippet = snippet[:97].rstrip() + "..."
         entry_id = entry.get("id")
@@ -290,6 +291,7 @@ def extract_quiz_questions(items: Sequence[dict[str, Any]]) -> tuple[list[QuizQu
                 snippet=snippet,
                 points_possible=points,
                 entry_id=str(entry_id) if entry_id is not None else None,
+                content_key=content,
             )
         )
     return questions, skipped
@@ -319,7 +321,8 @@ def extract_classic_quiz_questions(
         except (TypeError, ValueError):
             position = index + 1
         title = str(question.get("question_name") or f"Question {position}").strip()
-        snippet = strip_html(str(question.get("question_text") or ""))
+        content = strip_html(str(question.get("question_text") or ""))
+        snippet = content
         if len(snippet) > 100:
             snippet = snippet[:97].rstrip() + "..."
         result.append(
@@ -329,6 +332,7 @@ def extract_classic_quiz_questions(
                 title=title or f"Question {position}",
                 snippet=snippet,
                 points_possible=points,
+                content_key=content,
             )
         )
     return result, skipped
