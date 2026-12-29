@@ -22,6 +22,7 @@ from .models import (
     CourseInfo,
     QuizMapping,
     QuizQuestion,
+    QuizReportAttempt,
     RunReport,
 )
 from .scoring import (
@@ -35,6 +36,7 @@ from .scoring import (
     find_clo_variants,
     format_points,
     parse_classic_quiz_report,
+    parse_new_quiz_student_analysis,
 )
 from .ui import Ui, describe_pattern, render_plan, render_summary
 
@@ -294,6 +296,7 @@ def prompt_quiz_mapping(
                 title=question.title,
                 points_possible=question.points_possible,
                 shares=shares,
+                entry_id=question.entry_id,
             )
         )
     return mappings
@@ -393,6 +396,7 @@ def _finish_quiz_plan(
                 "(Canvas only accepts grades on published assignments)"
             )
     plan.quiz_items = {mapping.item_id: mapping for mapping in mappings}
+    plan.quiz_question_order = [question.item_id for question in questions]
     plan.targets = targets
     return plan
 
@@ -427,6 +431,74 @@ def plan_classic_quiz_assignment(
     return _finish_quiz_plan(
         ui, plan, source_name, questions, ignored, existing_by_name, existing_published
     )
+
+
+def _map_quiz_report_item_ids(
+    plan: AssignmentPlan, report_rows: dict[int, list[QuizReportAttempt]]
+) -> dict[str, str]:
+    """Map New Quizzes report ItemIDs to the plan's quiz item ids."""
+    report_ids: list[str] = []
+    for attempts in report_rows.values():
+        if attempts:
+            report_ids = list(attempts[0].scores.keys())
+            break
+    if not report_ids:
+        return {}
+    aliases: dict[str, str] = {}
+    for mapping in plan.quiz_items.values():
+        aliases[mapping.item_id] = mapping.item_id
+        if mapping.entry_id:
+            aliases[mapping.entry_id] = mapping.item_id
+    order = plan.quiz_question_order
+    mapped: dict[str, str] = {}
+    for index, report_id in enumerate(report_ids):
+        if report_id in aliases:
+            mapped[report_id] = aliases[report_id]
+        elif index < len(order):
+            mapped[report_id] = order[index]
+        else:
+            mapped[report_id] = report_id
+    return mapped
+
+
+def _choose_quiz_report_attempt(
+    attempts: list[QuizReportAttempt], submission: dict[str, Any]
+) -> QuizReportAttempt:
+    if len(attempts) == 1:
+        return attempts[0]
+    try:
+        recorded = float(submission.get("score"))
+    except (TypeError, ValueError):
+        recorded = None
+    if recorded is not None:
+        for attempt in reversed(attempts):
+            score = attempt.overall_score
+            if score is None:
+                values = [v for v in attempt.scores.values() if v is not None]
+                score = sum(values)
+            if abs(score - recorded) <= 0.01:
+                return attempt
+    try:
+        wanted_attempt = int(submission.get("attempt"))
+    except (TypeError, ValueError):
+        wanted_attempt = None
+    for attempt in attempts:
+        if wanted_attempt is not None and attempt.attempt == wanted_attempt:
+            return attempt
+    return attempts[-1]
+
+
+def _quiz_report_item_results(
+    attempt: QuizReportAttempt, item_id_map: dict[str, str]
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "item_id": item_id_map.get(report_id, report_id),
+            "position": index,
+            "score": score,
+        }
+        for index, (report_id, score) in enumerate(attempt.scores.items(), start=1)
+    ]
 
 
 # --------------------------------------------------------------------------- #
@@ -545,6 +617,11 @@ def execute_plan(
                 "no CLO grades can be computed"
             )
 
+    new_quiz_report_rows: dict[int, list[QuizReportAttempt]] | None = None
+    new_quiz_report_map: dict[str, str] = {}
+    new_quiz_report_tried = False
+    new_quiz_report_failed: str | None = None
+
     for submission in submissions:
         if not isinstance(submission, dict):
             continue
@@ -608,6 +685,7 @@ def execute_plan(
                         f"skipped {name}: Canvas submission has no id — cannot read quiz items"
                     )
                     continue
+                use_report = False
                 try:
                     quiz_submission = client.get_new_quiz_submission(
                         course_id, plan.assignment_id, submission_id
@@ -615,23 +693,97 @@ def execute_plan(
                     item_results = client.list_new_quiz_item_results(
                         course_id, plan.assignment_id, submission_id
                     )
+                except CanvasAPIError as exc:
+                    if exc.status in (404, 405):
+                        use_report = True
+                        if not new_quiz_report_tried:
+                            new_quiz_report_tried = True
+                            try:
+                                with ui.status(
+                                    f"Generating the New Quizzes analysis report for "
+                                    f"'{plan.assignment_name}' …"
+                                ):
+                                    report_csv = client.fetch_new_quiz_report_csv(
+                                        course_id, plan.assignment_id
+                                    )
+                                new_quiz_report_rows = parse_new_quiz_student_analysis(
+                                    report_csv
+                                )
+                                new_quiz_report_map = _map_quiz_report_item_ids(
+                                    plan, new_quiz_report_rows
+                                )
+                                plan.warnings.append(
+                                    "New Quizzes submission endpoints are unavailable — "
+                                    "used the Student Analysis report for per-question scores"
+                                )
+                                plan.warnings.append(
+                                    "the Student Analysis report does not expose fudge "
+                                    "points — submissions with fudge adjustments are skipped"
+                                )
+                                if not new_quiz_report_rows:
+                                    plan.warnings.append(
+                                        "the New Quizzes analysis report has no student rows"
+                                    )
+                            except CanvasError as report_exc:
+                                new_quiz_report_failed = str(report_exc)
+                                plan.errors.append(
+                                    "could not get the New Quizzes analysis report: "
+                                    + new_quiz_report_failed
+                                )
+                    else:
+                        stats.graded_submissions += 1
+                        stats.skipped_no_items += 1
+                        plan.warnings.append(
+                            f"skipped {name}: could not read quiz responses: {exc}"
+                        )
+                        continue
                 except CanvasError as exc:
                     stats.graded_submissions += 1
                     stats.skipped_no_items += 1
                     plan.warnings.append(f"skipped {name}: could not read quiz responses: {exc}")
                     continue
-                authoritative = (
-                    quiz_submission.get("authoritative_result")
-                    if isinstance(quiz_submission.get("authoritative_result"), dict)
-                    else {}
-                )
-                fudge = authoritative.get("fudge_points")
-                auth_status = str(authoritative.get("status") or "").lower()
-                top_status = str(quiz_submission.get("status") or "").lower()
-                pending_review = bool(authoritative.get("requires_additional_review")) or (
-                    auth_status not in ("", "graded")
-                    or top_status in ("needs_grading", "pending_review")
-                )
+                if use_report:
+                    if new_quiz_report_rows is None:
+                        stats.graded_submissions += 1
+                        stats.skipped_no_items += 1
+                        plan.warnings.append(
+                            f"skipped {name}: could not read quiz responses "
+                            f"({new_quiz_report_failed or 'no report'})"
+                        )
+                        continue
+                    try:
+                        uid = int(submission.get("user_id"))
+                    except (TypeError, ValueError):
+                        uid = None
+                    attempts = new_quiz_report_rows.get(uid) if uid is not None else None
+                    if not attempts:
+                        stats.graded_submissions += 1
+                        stats.skipped_no_items += 1
+                        plan.warnings.append(
+                            f"skipped {name}: no quiz attempt in the Student Analysis report"
+                        )
+                        continue
+                    chosen_attempt = _choose_quiz_report_attempt(attempts, submission)
+                    item_results = _quiz_report_item_results(
+                        chosen_attempt, new_quiz_report_map
+                    )
+                    fudge = 0.0
+                    pending_review = False
+                else:
+                    authoritative = (
+                        quiz_submission.get("authoritative_result")
+                        if isinstance(quiz_submission.get("authoritative_result"), dict)
+                        else {}
+                    )
+                    fudge = authoritative.get("fudge_points")
+                    auth_status = str(authoritative.get("status") or "").lower()
+                    top_status = str(quiz_submission.get("status") or "").lower()
+                    pending_review = bool(
+                        authoritative.get("requires_additional_review")
+                    ) or (
+                        auth_status not in ("", "graded")
+                        or top_status in ("needs_grading", "pending_review")
+                    )
                 evaluation = evaluate_quiz_submission(
                     submission,
                     plan.quiz_items,

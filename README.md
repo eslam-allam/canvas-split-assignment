@@ -32,7 +32,11 @@ Each CLO's assignment points possible is the sum of the question points
 attributed to it. Student scores come from:
 
 * **New Quizzes** — item results for Canvas's score-to-keep attempt, using
-  partial credit per item;
+  partial credit per item. If an instance does not serve the New Quizzes
+  submission-results API (it returns 404), the tool automatically falls back to
+  generating the quiz's Student Analysis report once and parsing its
+  per-question earned points. That fallback report does not expose fudge points,
+  so submissions with fudge adjustments are skipped and warned about;
 * **Classic Quizzes** — the quiz's Student Analysis report (generated through
   the Quiz Reports API and parsed for per-question earned points), matched with
   each student's kept quiz submission.
@@ -49,6 +53,9 @@ The same grade-integrity rules apply:
 
 The New Quizzes API uses a separate token scope
 (`/api/quiz/v1/...`); if the token lacks it, the tool reports a 403 warning.
+When falling back to the Student Analysis report, the tool sends a
+report-generation POST to `/api/quiz/v1/.../reports` (this does not change any
+quiz, submission, or grade data), polls its progress, and downloads the CSV.
 Classic Quizzes use the standard `/api/v1/courses/:id/quizzes/...` endpoints.
 
 ### How grades are posted

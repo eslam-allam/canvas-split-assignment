@@ -47,6 +47,8 @@ class QuizQuestion:
     title: str
     snippet: str
     points_possible: float
+    #: New Quizzes question-entry id (used by the Student Analysis report)
+    entry_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -60,6 +62,16 @@ class QuizMapping:
     #: CLO label -> share of the question's points (1.0 = full points; shares may
     #: exceed 1/n when a question gives full points to several CLOs).
     shares: dict[str, float]
+    entry_id: str | None = None
+
+
+@dataclass(frozen=True)
+class QuizReportAttempt:
+    """One student attempt row from a New Quizzes Student Analysis report."""
+
+    attempt: int | None
+    scores: dict[str, float | None]
+    overall_score: float | None = None
 
 
 @dataclass
@@ -112,6 +124,8 @@ class AssignmentPlan:
     quiz_kind: str | None = None
     #: Classic Quizzes quiz id (New Quizzes use the assignment id)
     quiz_id: int | None = None
+    #: item ids of every gradable quiz question, in report order
+    quiz_question_order: list[str] = field(default_factory=list)
     unmatched: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)

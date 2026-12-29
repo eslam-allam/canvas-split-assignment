@@ -113,6 +113,9 @@ class FakeCanvas:
         self.classic_submissions: dict[int, list[dict]] = {}  # quiz_id -> quiz_submissions
         self.classic_report_csv: str = ""
         self.classic_report_requests: int = 0
+        self.nq_submissions_unavailable: bool = False
+        self.nq_report_csv: str = ""
+        self.nq_report_requests: int = 0
         self.posted: dict[int, dict[int, float]] = {}  # aid -> {uid: score}
         self.progress: dict[int, dict] = {}
         self._progress_counter = 0
@@ -207,6 +210,30 @@ class FakeCanvas:
             return httpx.Response(
                 200, text=self.classic_report_csv, headers={"content-type": "text/csv"}
             )
+        if path == "/files/nq_report.csv" and method == "GET":
+            return httpx.Response(
+                200, text=self.nq_report_csv, headers={"content-type": "text/csv"}
+            )
+
+        match = re.fullmatch(r"/api/quiz/v1/courses/(\d+)/quizzes/(\d+)/reports", path)
+        if match and method == "POST":
+            self.nq_report_requests += 1
+            self.progress[555] = {
+                "id": 555,
+                "workflow_state": "completed",
+                "completion": 100,
+                "results": {"url": "https://canvas.test/files/nq_report.csv"},
+            }
+            return httpx.Response(
+                201,
+                json={
+                    "progress": {
+                        "id": "555",
+                        "workflow_state": "queued",
+                        "url": "https://canvas.test/api/v1/progress/555",
+                    }
+                },
+            )
 
         match = re.fullmatch(r"/api/v1/courses/(\d+)/quizzes/(\d+)/reports", path)
         if match and method == "POST":
@@ -252,6 +279,10 @@ class FakeCanvas:
             r"/api/quiz/v1/courses/(\d+)/quizzes/(\d+)/submissions/(\d+)/item_results", path
         )
         if match and method == "GET":
+            if self.nq_submissions_unavailable:
+                return httpx.Response(
+                    404, json={"errors": [{"message": "An error occurred.", "error_code": "not_found"}]}
+                )
             sid = int(match.group(3))
             self.quiz_requests.append((int(match.group(2)), sid))
             if sid not in self.quiz_item_results:
@@ -262,6 +293,10 @@ class FakeCanvas:
             r"/api/quiz/v1/courses/(\d+)/quizzes/(\d+)/submissions/(\d+)", path
         )
         if match and method == "GET":
+            if self.nq_submissions_unavailable:
+                return httpx.Response(
+                    404, json={"errors": [{"message": "An error occurred.", "error_code": "not_found"}]}
+                )
             sid = int(match.group(3))
             if sid not in self.quiz_submissions:
                 return httpx.Response(404, json={"errors": [{"message": "not found"}]})
@@ -901,6 +936,73 @@ def test_quiz_full_points_to_each_clo_reuses_existing_assignment(monkeypatch):
     assert targets["CLO1"].points_possible == 4.0
     assert targets["CLO2"].points_possible == 4.0
     assert sorted(fake.graded) == [(99, 7, "3"), (501, 7, "3")]
+
+
+def test_new_quiz_falls_back_to_student_analysis_report(monkeypatch):
+    fake = make_quiz_canvas()
+    fake.nq_submissions_unavailable = True
+    header = (
+        "Name,ID,SectionIDs,SectionNames,Submitted,ElapsedTime,Attempt,"
+        "ItemID,ItemType,Q1,EarnedPoints,Status,"
+        "ItemID,ItemType,Q2,EarnedPoints,Status,"
+        "ItemID,ItemType,Q3,EarnedPoints,Status,"
+        "NumberOfCorrect,NumberOfIncorrect,NoResponse,PointsPossible,OverallScore"
+    )
+
+    def row(name, uid, uid_q2_status="Graded", q1=4.0, q2=4.0, q3=4.0, overall=12.0):
+        return (
+            f"{name},{uid},1,Sec,2026-01-01,00:10:00,1,"
+            f"6318,multiple_choice,Q1,{q1},Graded,"
+            f"6319,multiple_choice,Q2,{q2},{uid_q2_status},"
+            f"6320,multiple_choice,Q3,{q3},Graded,"
+            f"3,0,0,12,{overall}"
+        )
+
+    fake.nq_report_csv = "\n".join(
+        [
+            header,
+            row("Jane", 7),
+            row("Sam", 8),
+            row("Ann", 11),
+            row("Bob", 12, uid_q2_status="Not Graded"),
+            row("Eve", 13),
+        ]
+    )
+    patch_transport(monkeypatch, fake)
+    ui = FakeUi(
+        checkbox_answers=[
+            [1],
+            [20],
+            ["CLO1"],
+            ["CLO2"],
+            [],  # Q3 not mapped
+        ],
+        text_answers=["CLO1, CLO2"],
+    )
+    report = RunReport()
+
+    code = run(ui, make_args(), report)
+
+    assert code == 0
+    assert fake.nq_report_requests == 1
+    by_name = {form["assignment[name]"][0]: form for form in fake.created}
+    assert set(by_name) == {"Quiz 1 - [CLO1]", "Quiz 1 - [CLO2]"}
+    assert by_name["Quiz 1 - [CLO1]"]["assignment[points_possible]"] == ["4"]
+    assert by_name["Quiz 1 - [CLO2]"]["assignment[points_possible]"] == ["4"]
+    assert sorted(fake.graded) == [
+        (501, 7, "4"),
+        (501, 8, "3"),  # late penalty of 2 spread evenly across 2 CLOs
+        (502, 7, "4"),
+        (502, 8, "3"),
+    ]
+    stats = report.plans[0].stats
+    assert stats.graded_submissions == 5
+    assert stats.skipped_pending == 1
+    assert stats.skipped_score_mismatch == 2
+    assert stats.skipped_ungraded == 1
+    assert stats.late_penalties == 1
+    assert stats.grades_posted == 4
+    assert any("Student Analysis report" in w for w in report.plans[0].warnings)
 
 
 # --------------------------------------------------------------------------- #

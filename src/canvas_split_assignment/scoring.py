@@ -14,6 +14,7 @@ from .models import (
     CriterionClo,
     QuizMapping,
     QuizQuestion,
+    QuizReportAttempt,
     SubmissionEvaluation,
 )
 
@@ -280,6 +281,7 @@ def extract_quiz_questions(items: Sequence[dict[str, Any]]) -> tuple[list[QuizQu
         snippet = strip_html(str(entry.get("item_body") or ""))
         if len(snippet) > 100:
             snippet = snippet[:97].rstrip() + "..."
+        entry_id = entry.get("id")
         questions.append(
             QuizQuestion(
                 item_id=str(raw_id),
@@ -287,6 +289,7 @@ def extract_quiz_questions(items: Sequence[dict[str, Any]]) -> tuple[list[QuizQu
                 title=title or f"Question {position}",
                 snippet=snippet,
                 points_possible=points,
+                entry_id=str(entry_id) if entry_id is not None else None,
             )
         )
     return questions, skipped
@@ -372,6 +375,93 @@ def parse_classic_quiz_report(csv_text: str) -> dict[int, dict[str, float]]:
             except ValueError:
                 scores[question_id] = 0.0
         parsed[user_id] = scores
+    return parsed
+
+
+def parse_new_quiz_student_analysis(
+    csv_text: str,
+) -> dict[int, list[QuizReportAttempt]]:
+    """Parse a New Quizzes ``student_analysis`` CSV report.
+
+    Returns ``{user_id: [QuizReportAttempt, ...]}``.  The report has repeated
+    question blocks headed ``ItemID``, ``ItemType``, question text,
+    ``EarnedPoints`` and ``Status``, plus a leading student ``ID``/``Attempt``
+    and a trailing ``OverallScore`` column.
+    """
+    rows = list(csv.reader(io.StringIO(csv_text or "")))
+    if len(rows) < 2:
+        return {}
+    header = [str(cell).lstrip("\ufeff").strip() for cell in rows[0]]
+    normalized = [re.sub(r"[^a-z0-9]", "", cell.lower()) for cell in header]
+    id_col = next((i for i, cell in enumerate(normalized) if cell == "id"), None)
+    if id_col is None:
+        return {}
+    attempt_col = next(
+        (i for i, cell in enumerate(normalized) if cell == "attempt"), None
+    )
+    overall_col = next(
+        (i for i, cell in enumerate(normalized) if cell == "overallscore"), None
+    )
+    item_starts = [i for i, cell in enumerate(normalized) if cell == "itemid"]
+    if not item_starts:
+        return {}
+    earned_aliases = {"earnedpoints", "pointsearned", "points", "score"}
+    blocks: list[tuple[int, int, int, int | None]] = []
+    for pos, start in enumerate(item_starts):
+        end = item_starts[pos + 1] if pos + 1 < len(item_starts) else len(header)
+        earned_col = next(
+            (i for i in range(start + 1, end) if normalized[i] in earned_aliases), None
+        )
+        status_col = next(
+            (i for i in range(start + 1, end) if normalized[i] == "status"), None
+        )
+        if earned_col is not None:
+            blocks.append((start, earned_col, status_col if status_col is not None else -1, pos))
+    if not blocks:
+        return {}
+
+    def _cell(row: list[str], index: int | None) -> str:
+        if index is None or index < 0 or index >= len(row):
+            return ""
+        return str(row[index]).strip()
+
+    def _number(raw: str) -> float | None:
+        raw = raw.strip()
+        if not raw:
+            return None
+        try:
+            return float(raw)
+        except ValueError:
+            return None
+
+    parsed: dict[int, list[QuizReportAttempt]] = {}
+    for row in rows[1:]:
+        if len(row) <= id_col:
+            continue
+        try:
+            user_id = int(_cell(row, id_col))
+        except ValueError:
+            continue
+        scores: dict[str, float | None] = {}
+        for start, earned_col, status_col, _pos in blocks:
+            item_id = _cell(row, start)
+            if not item_id:
+                continue
+            status = _cell(row, status_col).lower()
+            if "not graded" in status or "notgraded" in status.replace(" ", ""):
+                scores[item_id] = None
+                continue
+            earned = _number(_cell(row, earned_col))
+            scores[item_id] = earned if earned is not None else 0.0
+        attempt_value = _cell(row, attempt_col)
+        try:
+            attempt = int(attempt_value) if attempt_value else None
+        except ValueError:
+            attempt = None
+        overall = _number(_cell(row, overall_col))
+        parsed.setdefault(user_id, []).append(
+            QuizReportAttempt(attempt=attempt, scores=scores, overall_score=overall)
+        )
     return parsed
 
 

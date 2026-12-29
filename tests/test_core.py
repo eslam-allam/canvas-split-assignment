@@ -22,6 +22,7 @@ from canvas_split_assignment.scoring import (
     find_clo_variants,
     format_points,
     parse_classic_quiz_report,
+    parse_new_quiz_student_analysis,
     score_assessment,
 )
 
@@ -493,6 +494,28 @@ def test_parse_classic_quiz_report_maps_user_and_question_points():
 def test_parse_classic_quiz_report_returns_empty_without_id_or_questions():
     assert parse_classic_quiz_report("") == {}
     assert parse_classic_quiz_report("name,score\nJane,10\n") == {}
+
+
+def test_parse_new_quiz_student_analysis_report():
+    csv_text = (
+        "Name,ID,SectionIDs,SectionNames,Submitted,ElapsedTime,Attempt,"
+        "ItemID,ItemType,Q1,EarnedPoints,Status,"
+        "ItemID,ItemType,Q2,EarnedPoints,Status,"
+        "NumberOfCorrect,NumberOfIncorrect,NoResponse,PointsPossible,OverallScore\n"
+        "Jane,7,1,Sec,2026-01-01,00:10:00,1,"
+        "6318,essay,Q1,3.5,Graded,6319,essay,Q2,0.0,Not Graded,"
+        "1,0,0,10,3.5\n"
+        "Sam,8,1,Sec,2026-01-01,00:10:00,1,"
+        "6318,essay,Q1,4.0,Graded,6319,essay,Q2,2.0,Graded,"
+        "2,0,0,10,6.0\n"
+    )
+    parsed = parse_new_quiz_student_analysis(csv_text)
+    assert parsed[7][0].attempt == 1
+    assert parsed[7][0].scores == {"6318": 3.5, "6319": None}
+    assert parsed[7][0].overall_score == 3.5
+    assert parsed[8][0].scores == {"6318": 4.0, "6319": 2.0}
+    assert parsed[8][0].overall_score == 6.0
+    assert parse_new_quiz_student_analysis("") == {}
 
 
 # --------------------------------------------------------------------------- #

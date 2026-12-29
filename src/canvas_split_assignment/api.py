@@ -147,13 +147,16 @@ class CanvasClient:
         *,
         params: dict[str, Any] | None = None,
         data: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
         idempotent: bool = True,
     ) -> httpx.Response:
         url = self._url(path)
         attempts = GET_ATTEMPTS if idempotent else POST_ATTEMPTS
         for attempt in range(1, attempts + 1):
             try:
-                response = self._client.request(method, url, params=params, data=data)
+                response = self._client.request(
+                    method, url, params=params, data=data, json=json_body
+                )
             except httpx.TimeoutException as exc:
                 if attempt < attempts:
                     time.sleep(min(2**attempt, 8))
@@ -512,3 +515,76 @@ class CanvasClient:
             f"/submissions/{submission_id}/item_results"
         )
         return list(self._paginate(path, params={"per_page": PER_PAGE}))
+
+    def fetch_new_quiz_report_csv(
+        self,
+        course_id: int,
+        assignment_id: int,
+        *,
+        timeout: float = 300.0,
+        interval: float = 1.0,
+    ) -> str:
+        """Generate/load a New Quiz's Student Analysis report CSV.
+
+        This is the fallback when the per-submission New Quizzes endpoints are
+        unavailable.  It POSTs a report-generation request (no quiz, grade, or
+        submission data is changed), polls the progress object with GET, and
+        downloads the resulting CSV.
+        """
+        path = (
+            f"/api/quiz/v1/courses/{course_id}/quizzes/{assignment_id}/reports"
+        )
+        response = self._request(
+            "POST",
+            path,
+            json_body={"quiz_report": {"report_type": "student_analysis"}},
+            idempotent=False,
+        )
+        report = self._json(response, self._url(path))
+        if not isinstance(report, dict):
+            raise CanvasError("Unexpected response when starting the quiz analysis report.")
+        file_url = ""
+        if isinstance(report.get("file"), dict):
+            file_url = str(report["file"].get("url") or "")
+        progress = report.get("progress") if isinstance(report.get("progress"), dict) else None
+        if progress is None and "workflow_state" in report:
+            progress = report
+        progress_url = ""
+        if isinstance(progress, dict):
+            progress_url = str(progress.get("url") or "")
+        elif report.get("progress_url"):
+            progress_url = str(report["progress_url"])
+        if not progress_url and isinstance(progress, dict) and progress.get("id") is not None:
+            progress_url = f"/api/v1/progress/{progress['id']}"
+        if not progress_url and isinstance(report.get("id"), (int, str)):
+            progress_url = f"/api/v1/progress/{report['id']}"
+        if not file_url and not progress_url:
+            raise CanvasError("Canvas did not return progress for the quiz analysis report.")
+
+        deadline = time.monotonic() + timeout
+        while not file_url:
+            if not progress_url:
+                raise CanvasError("Canvas did not return progress for the quiz analysis report.")
+            polled = self._json(self._request("GET", progress_url), self._url(progress_url))
+            if not isinstance(polled, dict):
+                raise CanvasError("Unexpected response while waiting for the quiz report.")
+            progress = polled
+            state = str(progress.get("workflow_state") or "").lower()
+            if state == "failed":
+                message = progress.get("message") or "unknown error"
+                raise CanvasError(
+                    f"Canvas could not generate the quiz analysis report: {message}"
+                )
+            if state == "completed":
+                results = progress.get("results")
+                if isinstance(results, dict) and results.get("url"):
+                    file_url = str(results["url"])
+                    break
+                if isinstance(progress.get("file"), dict) and progress["file"].get("url"):
+                    file_url = str(progress["file"]["url"])
+                    break
+            if time.monotonic() >= deadline:
+                raise CanvasError("Timed out waiting for Canvas to generate the quiz report.")
+            time.sleep(interval)
+        download = self._request("GET", file_url)
+        return download.text
