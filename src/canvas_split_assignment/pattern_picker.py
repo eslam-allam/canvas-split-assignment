@@ -56,10 +56,16 @@ class PatternPickerState:
     selectable: list[CriterionView]
     criterion_index: int = 0
     section_index: int = 0
+    selection_start: int = 0
+    selection_end: int = 0
     inner_index: int = 0
     phase: str = "section"  # section | inner | preview
     pattern: str = ""
     preview_rows: list[PreviewRow] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if self.selectable:
+            self._sync_selection()
 
     @property
     def current_criterion(self) -> CriterionView:
@@ -67,7 +73,14 @@ class PatternPickerState:
 
     @property
     def current_section(self) -> Section:
-        return self.current_criterion.sections[self.section_index]
+        text = self.current_criterion.display_text
+        return Section(
+            start=self.selection_start,
+            end=self.selection_end,
+            inner_spans=inner_spans_for_section(
+                text, self.selection_start, self.selection_end
+            ),
+        )
 
     @property
     def current_inner_span(self) -> tuple[int, int]:
@@ -75,13 +88,24 @@ class PatternPickerState:
 
     @property
     def current_section_text(self) -> str:
-        section = self.current_section
-        return self.current_criterion.display_text[section.start : section.end]
+        return self.current_criterion.display_text[
+            self.selection_start : self.selection_end
+        ]
 
     @property
     def current_inner_text(self) -> str:
         start, end = self.current_inner_span
         return self.current_criterion.display_text[start:end]
+
+    @property
+    def section_adjusted(self) -> bool:
+        preset = self.current_criterion.sections[self.section_index]
+        return (self.selection_start, self.selection_end) != (preset.start, preset.end)
+
+    def _sync_selection(self) -> None:
+        preset = self.current_criterion.sections[self.section_index]
+        self.selection_start = preset.start
+        self.selection_end = preset.end
 
     def move_criterion(self, delta: int) -> None:
         self.criterion_index = max(
@@ -89,11 +113,35 @@ class PatternPickerState:
         )
         self.section_index = 0
         self.inner_index = 0
+        self._sync_selection()
 
     def move_section(self, delta: int) -> None:
         sections = self.current_criterion.sections
         self.section_index = max(0, min(len(sections) - 1, self.section_index + delta))
         self.inner_index = 0
+        self._sync_selection()
+
+    def adjust_section(self, edge: str, grow: bool) -> None:
+        text = self.current_criterion.display_text
+        start, end = adjust_section_bounds(
+            text, self.selection_start, self.selection_end, edge=edge, grow=grow
+        )
+        if (start, end) != (self.selection_start, self.selection_end):
+            self.selection_start = start
+            self.selection_end = end
+            self.inner_index = 0
+
+    def grow_left(self) -> None:
+        self.adjust_section("left", True)
+
+    def shrink_left(self) -> None:
+        self.adjust_section("left", False)
+
+    def grow_right(self) -> None:
+        self.adjust_section("right", True)
+
+    def shrink_right(self) -> None:
+        self.adjust_section("right", False)
 
     def choose_section(self) -> None:
         self.inner_index = 0
@@ -247,6 +295,140 @@ def find_candidate_sections(text: str) -> tuple[list[Section], bool]:
         for start, end in tokens
     ]
     return fallback, False
+
+
+_CLAUSE_SEPARATORS = ("\n", "|", ";", "•", " - ", " — ", " – ", ": ")
+
+
+def _trim_span(text: str, start: int, end: int) -> tuple[int, int]:
+    while start < end and text[start].isspace():
+        start += 1
+    while end > start and text[end - 1].isspace():
+        end -= 1
+    return start, end
+
+
+def _top_level_clause_spans(text: str) -> list[tuple[int, int]]:
+    """Split criterion text at top-level line/clause separators."""
+    spans: list[tuple[int, int]] = []
+    depth = 0
+    segment_start = 0
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char in _DELIMITER_PAIRS:
+            depth += 1
+            index += 1
+            continue
+        if char in _DELIMITER_PAIRS.values():
+            if depth > 0:
+                depth -= 1
+            index += 1
+            continue
+        if depth == 0:
+            matched = next(
+                (
+                    separator
+                    for separator in _CLAUSE_SEPARATORS
+                    if text.startswith(separator, index)
+                ),
+                None,
+            )
+            if matched is not None:
+                spans.append((segment_start, index))
+                index += len(matched)
+                segment_start = index
+                continue
+        index += 1
+    spans.append((segment_start, len(text)))
+    return spans
+
+
+def find_section_presets(text: str) -> tuple[list[Section], bool]:
+    """Return selectable outer section presets and whether rich anchors exist."""
+    if not text:
+        return [], False
+    detected, rich = find_candidate_sections(text)
+    presets: list[Section] = []
+    seen: set[tuple[int, int]] = set()
+
+    def add(start: int, end: int) -> None:
+        start, end = _trim_span(text, start, end)
+        if start >= end or (start, end) in seen:
+            return
+        seen.add((start, end))
+        presets.append(
+            Section(
+                start=start,
+                end=end,
+                inner_spans=inner_spans_for_section(text, start, end),
+            )
+        )
+
+    if rich:
+        for section in detected:
+            add(section.start, section.end)
+        add(0, len(text))
+    else:
+        add(0, len(text))
+    for start, end in _top_level_clause_spans(text):
+        add(start, end)
+    if not rich:
+        for section in detected:
+            add(section.start, section.end)
+    if not presets:
+        for start, end in _word_tokens(text):
+            add(start, end)
+    return presets, rich
+
+
+def _selection_units(text: str) -> list[tuple[int, int]]:
+    """Word-like tokens plus single punctuation characters, excluding whitespace."""
+    units: list[tuple[int, int]] = []
+    position = 0
+    for match in _WORD_TOKEN_RE.finditer(text):
+        start, end = match.span()
+        for index in range(position, start):
+            if not text[index].isspace():
+                units.append((index, index + 1))
+        units.append((start, end))
+        position = end
+    for index in range(position, len(text)):
+        if not text[index].isspace():
+            units.append((index, index + 1))
+    return units
+
+
+def adjust_section_bounds(
+    text: str, start: int, end: int, *, edge: str, grow: bool
+) -> tuple[int, int]:
+    """Grow or shrink one edge of a section by one word/punctuation unit."""
+    if edge not in ("left", "right"):
+        raise ValueError(f"unknown section edge: {edge}")
+    units = _selection_units(text)
+    if not units:
+        return start, end
+    included = [
+        index
+        for index, (unit_start, unit_end) in enumerate(units)
+        if unit_start >= start and unit_end <= end
+    ]
+    if not included:
+        return start, end
+    first, last = included[0], included[-1]
+    if edge == "left":
+        if grow:
+            if first > 0:
+                start = units[first - 1][0]
+        elif first < last:
+            start = units[first + 1][0]
+    else:
+        if grow:
+            if last + 1 < len(units):
+                end = units[last + 1][1]
+        elif last > first:
+            end = units[last - 1][1]
+    return start, end
 
 
 def candidate_spans(text: str) -> list[tuple[int, int]]:
@@ -441,7 +623,7 @@ def build_picker_state(rubric: list[dict[str, Any]]) -> PatternPickerState:
         fallback_text = ""
         fallback_sections: list[Section] = []
         for text in texts:
-            sections, rich = find_candidate_sections(text)
+            sections, rich = find_section_presets(text)
             if sections and rich:
                 chosen_text = text
                 chosen_sections = sections
@@ -541,18 +723,20 @@ def _pick_fragments(state: PatternPickerState) -> list[tuple[str, str]]:
             )
         )
     else:
+        adjusted = " (adjusted)" if state.section_adjusted else ""
         fragments.extend(
             [
                 ("class:header", "CLO pattern picker — Step 1/2: choose the whole section\n"),
                 (
                     "class:help",
-                    "↑/↓ choose criterion · ←/→ choose section · Enter choose part to capture · Esc cancel\n\n",
+                    "↑/↓ criterion · ←/→ section · [ ] grow left/right · "
+                    "{ } shrink left/right · Enter choose part · Esc cancel\n\n",
                 ),
                 (
                     "class:header",
                     f"Criterion {criterion.number} of {len(state.criteria)} · "
                     f"{format_points(criterion.points)} pts · "
-                    f"section {state.section_index + 1}/{len(criterion.sections)}\n\n",
+                    f"section {state.section_index + 1}/{len(criterion.sections)}{adjusted}\n\n",
                 ),
             ]
         )
@@ -561,11 +745,15 @@ def _pick_fragments(state: PatternPickerState) -> list[tuple[str, str]]:
                 text, criterion, state.section_index, section, None
             )
         )
+        selected = re.sub(r"\s+", " ", state.current_section_text).strip()
+        if len(selected) > 100:
+            selected = selected[:100] + "…"
         fragments.append(("", "\n\n"))
         fragments.append(
             (
                 "class:help",
-                "The selected section will become literal context; you'll choose "
+                f"Selected section: '{selected}'\n"
+                "The selected section becomes literal context; you'll choose "
                 "the CLO part inside it next.",
             )
         )
@@ -651,6 +839,30 @@ def pick_pattern_interactive(rubric: list[dict[str, Any]]) -> str | None:
             state.move_section(1)
         elif state.phase == "inner":
             state.move_inner(1)
+        event.app.invalidate()
+
+    @bindings.add("[")
+    def _grow_left(event: Any) -> None:
+        if state.phase == "section":
+            state.grow_left()
+        event.app.invalidate()
+
+    @bindings.add("]")
+    def _grow_right(event: Any) -> None:
+        if state.phase == "section":
+            state.grow_right()
+        event.app.invalidate()
+
+    @bindings.add("{")
+    def _shrink_left(event: Any) -> None:
+        if state.phase == "section":
+            state.shrink_left()
+        event.app.invalidate()
+
+    @bindings.add("}")
+    def _shrink_right(event: Any) -> None:
+        if state.phase == "section":
+            state.shrink_right()
         event.app.invalidate()
 
     @bindings.add("enter")

@@ -140,12 +140,21 @@ has no group). The criterion's `description` is tried first, then
 `long_description`.
 
 The pattern prompt always offers **Pick from this rubric (interactive)** in two
-steps: first highlight the whole rubric section (for example `[CLO: B1]`), then
-highlight the part to capture inside it (for example `B1`). The tool generates
-the regex automatically and shows a live preview of what it captures across
-all criteria before you accept. Previously used patterns are also offered as a
-choice list, along with an option to enter a new pattern manually. Quiz
-assignments never prompt for a regex.
+steps:
+
+1. **Choose the outer section** — cycle presets (detected `[CLO: B1]`/code
+   section, whole criterion, clauses, tokens) with **←/→**, and move between
+   criteria with **↑/↓**. Adjust the highlighted section with **`[`** / **`]`**
+   (grow left/right) and **`{`** / **`}`** (shrink left/right). The selected
+   section becomes literal context in the generated regex.
+2. **Choose what to capture** — **←/→** cycles all tokens inside the section
+   (code-like tokens first). The inner token becomes the capture group.
+
+The tool generates the regex automatically and shows a live preview of what it
+captures across all criteria before you accept (Enter accepts, Backspace goes
+back, Esc cancels). Previously used patterns are also offered as a choice
+list, along with an option to enter a new pattern manually. Quiz assignments
+never prompt for a regex.
 
 Then review the plan and confirm. A full summary (created/reused assignments,
 students graded, points posted, warnings, errors) is printed at the end.

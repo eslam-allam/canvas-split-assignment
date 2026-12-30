@@ -6,11 +6,13 @@ from canvas_split_assignment.pattern_picker import (
     PatternPickerState,
     _pick_fragments,
     _preview_fragments,
+    adjust_section_bounds,
     build_candidate_patterns,
     build_picker_state,
     candidate_spans,
     choose_best_pattern,
     find_candidate_sections,
+    find_section_presets,
     generalize_selection,
     inner_spans_for_section,
     preview_pattern,
@@ -282,3 +284,128 @@ def test_two_step_picker_state_navigation_and_fragments():
 def test_picker_requires_selectable_text():
     with pytest.raises(ValueError, match="no selectable text"):
         build_picker_state([{"description": "   ", "points": 1}])
+
+
+def test_section_presets_include_whole_criterion_clauses_and_brackets():
+    text = "Part 01 - Correct Outputs [CLO: B1]"
+    presets, rich = find_section_presets(text)
+    assert rich
+    values = [text[section.start : section.end] for section in presets]
+    # Detected bracket section remains the default first preset.
+    assert values[0] == "[CLO: B1]"
+    assert text in values
+    assert "Correct Outputs [CLO: B1]" in values
+    assert "Part 01" in values
+
+
+def test_clause_splitting_ignores_separators_inside_brackets():
+    text = "Part 01: Correct Outputs [CLO: B1]"
+    presets, _ = find_section_presets(text)
+    values = [text[section.start : section.end] for section in presets]
+    assert "Part 01" in values
+    assert "Correct Outputs [CLO: B1]" in values
+    assert "Correct Outputs [CLO" not in values
+    assert "B1]" not in values
+
+
+def test_no_bracket_criterion_offers_whole_criterion_section():
+    text = "Correct Outputs: B1"
+    presets, rich = find_section_presets(text)
+    assert rich  # B1 is still detected as a code-like token.
+    values = [text[section.start : section.end] for section in presets]
+    assert values[0] == "B1"
+    assert text in values
+    assert "Correct Outputs" in values
+
+    state = build_picker_state([{"description": text, "points": 4}])
+    assert state.current_section_text == "B1"
+    state.move_section(1)
+    assert state.current_section_text == text
+    state.choose_section()
+    assert state.current_inner_text == "B1"
+    state.confirm_inner()
+    assert state.pattern
+    assert state.preview_rows[0].captured == "B1"
+
+
+def test_plain_criterion_presets_include_whole_text_and_clauses():
+    text = "Part 01 - Teamwork and participation"
+    presets, rich = find_section_presets(text)
+    assert not rich
+    values = [text[section.start : section.end] for section in presets[:4]]
+    assert values[0] == text
+    assert "Part 01" in values
+    assert "Teamwork and participation" in values
+
+
+def test_grow_and_shrink_left_and_right_edges():
+    text = "Part 01 - Correct Outputs [CLO: B1] Analysis"
+    state = build_picker_state([{"description": text, "points": 4}])
+    assert state.current_section_text == "[CLO: B1]"
+    assert not state.section_adjusted
+
+    state.grow_left()
+    assert state.current_section_text == "Outputs [CLO: B1]"
+    assert state.section_adjusted
+    state.shrink_left()
+    assert state.current_section_text == "[CLO: B1]"
+    state.shrink_left()
+    assert state.current_section_text == "CLO: B1]"
+
+    state.grow_right()
+    assert state.current_section_text == "CLO: B1] Analysis"
+    state.shrink_right()
+    assert state.current_section_text == "CLO: B1]"
+    state.grow_left()
+    assert state.current_section_text == "[CLO: B1]"
+    state.grow_right()
+    assert state.current_section_text == "[CLO: B1] Analysis"
+    state.shrink_right()
+    assert state.current_section_text == "[CLO: B1]"
+
+
+def test_shrink_never_collapses_selection_to_empty():
+    text = "Part 01 - Correct Outputs"
+    presets = [section for section in find_section_presets(text)[0] if text[section.start : section.end] == "Part 01"]
+    start, end = presets[0].start, presets[0].end
+    assert adjust_section_bounds(text, start, end, edge="left", grow=False) == (
+        start + 5,
+        end,
+    )
+    start, end = adjust_section_bounds(text, start, end, edge="left", grow=False)
+    assert text[start:end] == "01"
+    assert adjust_section_bounds(text, start, end, edge="left", grow=False) == (
+        start,
+        end,
+    )
+    assert adjust_section_bounds(text, start, end, edge="right", grow=False) == (
+        start,
+        end,
+    )
+
+
+def test_adjusted_section_is_used_for_regex_generation_and_preview():
+    rubric = [
+        {"description": "[CLO: B1] Analysis", "points": 4},
+        {"description": "[CLO: A2] Analysis", "points": 2},
+    ]
+    state = build_picker_state(rubric)
+    state.grow_right()
+    assert state.current_section_text == "[CLO: B1] Analysis"
+    assert state.section_adjusted
+    pick_text = "".join(text for _style, text in _pick_fragments(state))
+    assert "(adjusted)" in pick_text
+    assert "Selected section: '[CLO: B1] Analysis'" in pick_text
+    assert "grow left/right" in pick_text
+
+    state.choose_section()
+    assert state.current_inner_text == "B1"
+    state.confirm_inner()
+    assert state.pattern == r"\[CLO:\s*([A-Z]\d+)\]\s*Analysis"
+    assert [row.captured for row in state.preview_rows] == ["B1", "A2"]
+    assert state.matched_count == 2
+
+
+def test_adjust_section_bounds_validates_edge():
+    with pytest.raises(ValueError, match="unknown section edge"):
+        adjust_section_bounds("abc", 0, 3, edge="middle", grow=True)
